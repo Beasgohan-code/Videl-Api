@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -27,6 +28,8 @@ import yt_dlp
 from yt_dlp.utils import DownloadError
 
 from config import settings
+
+logger = logging.getLogger("videl.downloader")
 
 # ---------------------------------------------------------------------------
 # Download job state (in-memory queue; persists only for the process lifetime)
@@ -415,6 +418,80 @@ def search_sync(
     raise RuntimeError(f"yt-dlp search failed: {last_error}")
 
 
+def list_formats_sync(url: str, *, source: Optional[str] = None) -> list[dict]:
+    """List all available formats for a URL (yt-dlp-like)."""
+    resolved_source = _guess_source(url, source)
+    cookies, cookies_file = _resolve_cookies(resolved_source)
+    proxy = _resolve_proxy(resolved_source)
+    tmp_dir = settings.download_dir / "_extract"
+    opts = _build_ydl_opts(
+        output_dir=tmp_dir,
+        format_selector=settings.download_format,
+        cookies=cookies,
+        cookies_file=cookies_file,
+        proxy=proxy,
+        skip_download=True,
+    )
+    last_error: Optional[Exception] = None
+    for attempt in range(1, settings.download_retries + 1):
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False, process=True)
+            formats = _safe_info(info).get("formats") or []
+            # Normalize format entries
+            out = []
+            for f in formats:
+                out.append({
+                    "format_id": f.get("format_id", ""),
+                    "ext": f.get("ext", ""),
+                    "quality": f.get("quality"),
+                    "resolution": f.get("resolution", ""),
+                    "vcodec": f.get("vcodec", "none"),
+                    "acodec": f.get("acodec", "none"),
+                    "filesize": f.get("filesize") or f.get("filesize_approx") or 0,
+                    "fps": f.get("fps"),
+                    "abr": f.get("abr"),
+                    "note": f.get("format_note", ""),
+                })
+            return out
+        except DownloadError as exc:
+            last_error = exc
+        except Exception as exc:
+            last_error = exc
+        if attempt < settings.download_retries:
+            time.sleep(0.8 * attempt)
+    raise RuntimeError(f"yt-dlp list_formats failed: {last_error}")
+
+
+def extract_thumbnail_sync(url: str, *, source: Optional[str] = None) -> Optional[str]:
+    """Extract thumbnail URL from a media URL."""
+    resolved_source = _guess_source(url, source)
+    cookies, cookies_file = _resolve_cookies(resolved_source)
+    proxy = _resolve_proxy(resolved_source)
+    tmp_dir = settings.download_dir / "_extract"
+    opts = _build_ydl_opts(
+        output_dir=tmp_dir,
+        format_selector=settings.download_format,
+        cookies=cookies,
+        cookies_file=cookies_file,
+        proxy=proxy,
+        skip_download=True,
+    )
+    last_error: Optional[Exception] = None
+    for attempt in range(1, settings.download_retries + 1):
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False, process=True)
+            return info.get("thumbnail") or info.get("thumbnails", [{}])[-1].get("url")
+        except DownloadError as exc:
+            last_error = exc
+        except Exception as exc:
+            last_error = exc
+        if attempt < settings.download_retries:
+            time.sleep(0.8 * attempt)
+    raise RuntimeError(f"yt-dlp extract_thumbnail failed: {last_error}")
+
+
 # ---------------------------------------------------------------------------
 # Subprocess integration for Spotify metadata
 # ---------------------------------------------------------------------------
@@ -731,6 +808,30 @@ async def embed_metadata(
     )
 
 
+async def list_formats(
+    url: str,
+    *,
+    source: Optional[str] = None,
+) -> list[dict]:
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(
+        None,
+        lambda: list_formats_sync(url, source=source),
+    )
+
+
+async def extract_thumbnail(
+    url: str,
+    *,
+    source: Optional[str] = None,
+) -> Optional[str]:
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(
+        None,
+        lambda: extract_thumbnail_sync(url, source=source),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Download queue management
 # ---------------------------------------------------------------------------
@@ -832,8 +933,11 @@ async def cancel_job(job_id: str) -> bool:
     return True
 
 
-async def list_jobs() -> list[dict]:
-    return [j.to_dict() for j in JOBS.values()]
+async def list_jobs(user_id: Optional[int] = None) -> list[dict]:
+    jobs = [j.to_dict() for j in JOBS.values()]
+    if user_id is not None:
+        jobs = [j for j in jobs if j.get("user_id") == user_id]
+    return jobs
 
 
 async def cleanup_stale_downloads() -> None:

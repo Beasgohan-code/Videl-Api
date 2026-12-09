@@ -1,9 +1,8 @@
 """
 Videl-Api Telegram Bot
 aiogram 3.x Dispatcher with Router pattern.
-Multi-source media download bot: 1000+ sites via yt-dlp including
-YouTube, SoundCloud, Spotify, Apple Music, Deezer, Bandcamp, TikTok,
-Instagram, Facebook, Twitter/X, Vimeo, Dailymotion, Audius, JioSaavn.
+Multi-source media download bot: 1000+ sites via yt-dlp.
+Full API key control from Telegram: create, list, view, edit, toggle, share, rotate.
 """
 
 from __future__ import annotations
@@ -12,6 +11,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 import traceback
 import uuid
@@ -30,9 +30,10 @@ from aiogram.types import (
     InlineQuery,
     PreCheckoutQuery,
     Update,
+    BotCommand,
 )
 
-from config import settings, list_all_sources, MUSIC_SOURCES
+from config import settings, list_all_sources, MUSIC_SOURCES, ALL_SOURCES, search_prefix_for
 from downloader import (
     DownloadJob,
     search as dl_search,
@@ -43,7 +44,10 @@ from downloader import (
     enqueue_download as dl_enqueue_download,
     get_job as dl_get_job,
     list_jobs as dl_list_jobs,
+    cancel_job as dl_cancel_job,
     JOBS,
+    list_formats as dl_list_formats,
+    extract_thumbnail as dl_extract_thumbnail,
 )
 from auth import (
     create_api_key as auth_create_key,
@@ -51,9 +55,29 @@ from auth import (
     revoke_api_key as auth_revoke_key,
     patch_api_key as auth_patch_key,
     rotate_api_key as auth_rotate_key,
-    _load_json,
-    _save_json,
-    KEYS_FILE,
+    get_user_by_telegram,
+    set_user_tier,
+    get_tier_info,
+    list_tiers,
+    add_favorite as auth_add_favorite,
+    list_favorites as auth_list_favorites,
+    remove_favorite as auth_remove_favorite,
+    create_schedule as auth_create_schedule,
+    list_schedules as auth_list_schedules,
+    toggle_schedule as auth_toggle_schedule,
+    set_key_scopes as auth_set_key_scopes,
+    get_key_scopes as auth_get_key_scopes,
+    record_key_usage as auth_record_key_usage,
+    get_key_usage as auth_get_key_usage,
+    set_download_concurrency as auth_set_download_concurrency,
+    get_download_concurrency as auth_get_download_concurrency,
+    set_file_type_filter as auth_set_file_type_filter,
+    get_file_type_filter as auth_get_file_type_filter,
+    set_custom_rate_limit as auth_set_custom_rate_limit,
+    get_custom_rate_limit as auth_get_custom_rate_limit,
+    create_key_share as auth_create_key_share,
+    list_key_shares as auth_list_key_shares,
+    write_audit_log as auth_write_audit_log,
     USERS_FILE,
 )
 
@@ -97,69 +121,19 @@ async def get_bot() -> Optional[Bot]:
 
 
 # ---------------------------------------------------------------------------
-# Storage helpers (JSON fallback)
+# User / tier helpers
 # ---------------------------------------------------------------------------
 
-def _load_json(path: str, default: Any) -> Any:
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return default
-
-
-def _save_json(path: str, data: Any) -> None:
-    try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, default=str)
-    except OSError as exc:
-        logger.error("Failed to save %s: %s", path, exc)
-
-
-def _load_users() -> list[dict]:
-    return _load_json(USERS_FILE, [])
-
-
-def _save_users(users: list[dict]) -> None:
-    _save_json(USERS_FILE, users)
+def _get_user(telegram_id: int) -> Optional[dict]:
+    return get_user_by_telegram(telegram_id)
 
 
 def _get_or_create_user(telegram_id: int, username: str = "", first_name: str = "") -> dict:
-    users = _load_users()
-    for u in users:
-        if u.get("telegram_id") == telegram_id:
-            return u
-    user = {
-        "telegram_id": telegram_id,
-        "username": username,
-        "first_name": first_name,
-        "tier": "free",
-        "keys": [],
-        "download_count": 0,
-        "monthly_bytes": 0,
-        "created_at": datetime.now(timezone.utc).isoformat(),
-    }
-    users.append(user)
-    _save_users(users)
-    return user
-
-
-def _set_user_field(telegram_id: int, field: str, value: Any) -> None:
-    users = _load_users()
-    for u in users:
-        if u.get("telegram_id") == telegram_id:
-            u[field] = value
-            break
-    _save_users(users)
-
-
-def _increment_counter(telegram_id: int, field: str, amount: int = 1) -> None:
-    users = _load_users()
-    for u in users:
-        if u.get("telegram_id") == telegram_id:
-            u[field] = u.get(field, 0) + amount
-            break
-    _save_users(users)
+    from auth import _load_users, _save_users, create_user
+    u = get_user_by_telegram(telegram_id)
+    if u:
+        return u
+    return create_user(telegram_id=telegram_id, username=username, first_name=first_name)
 
 
 def _is_owner(telegram_id: int) -> bool:
@@ -171,10 +145,8 @@ def _is_admin(telegram_id: int) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# URL detection
+# URL detection (expanded sources)
 # ---------------------------------------------------------------------------
-
-import re
 
 URL_PATTERN = re.compile(
     r"https?://(?:www\.)?(?:youtube\.com/watch\?v=|youtu\.be/|youtube\.com/playlist\?list=|"
@@ -284,6 +256,7 @@ def main_menu_keyboard(is_admin: bool = False) -> InlineKeyboardMarkup:
         [_cb_button("⭐ Favorites", "cb:favorites"), _cb_button("🎛️ Quality", "cb:quality")],
         [_cb_button("📊 Stats", "cb:stats"), _cb_button("⚙️ Settings", "cb:settings")],
         [_cb_button("📡 Sources", "cb:sources"), _cb_button("📢 Status", "cb:status")],
+        [_cb_button("🎯 Formats", "cb:formats"), _cb_button("⏰ Schedule", "cb:schedule")],
     ]
     if is_admin:
         rows.append([_cb_button("👑 Admin Panel", "cb:admin")])
@@ -301,23 +274,26 @@ def tier_keyboard() -> InlineKeyboardMarkup:
 
 def keys_keyboard() -> InlineKeyboardMarkup:
     return _keyboard([
-        [_cb_button("Create Key", "cb:key:create"), _cb_button("List Keys", "cb:key:list")],
-        [_cb_button("Rotate Key", "cb:key:rotate"), _cb_button("Revoke Key", "cb:key:revoke")],
+        [_cb_button("📋 List Keys", "cb:key:list"), _cb_button("➕ Create Key", "cb:key:create")],
+        [_cb_button("🔄 Rotate Key", "cb:key:rotate"), _cb_button("🗑️ Revoke Key", "cb:key:revoke")],
+        [_cb_button("⚙️ Edit Key", "cb:key:edit"), _cb_button("🔗 Share Key", "cb:key:share")],
+        [_cb_button("📊 Key Usage", "cb:key:usage"), _cb_button("🔒 Toggle Active", "cb:key:toggle")],
         [_cb_button("⬅️ Back", "cb:menu")],
     ])
 
 
 def admin_keyboard() -> InlineKeyboardMarkup:
     return _keyboard([
-        [_cb_button("Users", "cb:admin:users"), _cb_button("Stats", "cb:admin:stats")],
-        [_cb_button("Broadcast", "cb:admin:broadcast"), _cb_button("All Keys", "cb:admin:keys")],
-        [_cb_button("System", "cb:admin:system"), _cb_button("⬅️ Back", "cb:menu")],
+        [_cb_button("👥 Users", "cb:admin:users"), _cb_button("📊 Stats", "cb:admin:stats")],
+        [_cb_button("📢 Broadcast", "cb:admin:broadcast"), _cb_button("🔑 All Keys", "cb:admin:keys")],
+        [_cb_button("⚙️ System", "cb:admin:system"), _cb_button("📋 All Users", "cb:admin:allusers")],
+        [_cb_button("⬅️ Back", "cb:menu")],
     ])
 
 
 def settings_keyboard() -> InlineKeyboardMarkup:
     return _keyboard([
-        [_cb_button("Language", "cb:settings:lang"), _cb_button("Notifications", "cb:settings:notify")],
+        [_cb_button("🌐 Language", "cb:settings:lang"), _cb_button("🔔 Notifications", "cb:settings:notify")],
         [_cb_button("⬅️ Back", "cb:menu")],
     ])
 
@@ -328,20 +304,20 @@ def build_welcome_message(first_name: str, is_admin: bool = False, is_owner: boo
         f"<b>Welcome, {rich_esc(first_name)}!</b>",
         rich_divider(),
         f"Role: {role}",
-        "Multi-source media download bot.",
+        "Multi-source media download bot with full API key control.",
         "Use the buttons below or send commands:",
         "/search <query> — search media",
         "/download <url> — download media",
         "/info <url> — track info",
+        "/formats <url> — list available formats",
         "/batch <url1> <url2> — batch download",
+        "/keys — manage API keys",
         "/recent — recent downloads",
         "/platforms — supported platforms",
-        "/favorites — your saved favorites",
-        "/quality — set download quality",
-        "/convert <url> <fmt> — convert audio",
-        "/top <query> — trending search",
-        "/ping — check bot latency",
-        "/donate — support the project",
+        "/favorites — saved favorites",
+        "/quality — download quality",
+        "/ping — bot latency",
+        "/donate — support project",
     ]
     return "\n".join(lines)
 
@@ -355,8 +331,10 @@ def build_help_message(is_admin: bool = False, is_owner: bool = False) -> str:
         "/search <query> — Search media across sources",
         "/download <url> — Download media file",
         "/info <url> — Get track/album info",
+        "/formats <url> — List available formats",
         "/lyrics <query> — Search lyrics",
-        "/key — Manage your API keys",
+        "/keys — Manage your API keys",
+        "/key:view <key_id> — View key details",
         "/createkey — Create a new API key",
         "/buy — Upgrade your tier",
         "/status — Bot status",
@@ -367,17 +345,18 @@ def build_help_message(is_admin: bool = False, is_owner: bool = False) -> str:
         "/notify — Notification settings",
         "/feedback — Send feedback",
         "/language — Change language",
-        "/users — List users (owner)",
-        "/stats — Bot statistics (owner)",
-        "/batch <urls...> — Batch download",
-        "/recent — Recent downloads",
-        "/platforms — Supported platforms",
         "/favorites — Your saved favorites",
         "/quality — Set download quality",
         "/convert <url> <fmt> — Convert audio format",
         "/top <query> — Trending search",
         "/ping — Check bot latency",
         "/donate — Support the project",
+        "/schedule <url> <cron> — Schedule recurring download",
+        "/users — List users (owner)",
+        "/stats — Bot statistics (owner)",
+        "/batch <urls...> — Batch download",
+        "/recent — Recent downloads",
+        "/platforms — Supported platforms",
     ]
     if is_admin or is_owner:
         lines.extend([
@@ -393,9 +372,13 @@ def build_help_message(is_admin: bool = False, is_owner: bool = False) -> str:
 
 
 def build_tier_message(tier: str, is_admin: bool = False) -> str:
+    info = get_tier_info(tier)
     return (
         f"<b>Your Tier: {tier.upper()}</b>\n"
         + rich_divider()
+        + f"Daily limit: {info.get('daily_limit', '∞')}\n"
+        + f"Monthly limit: {info.get('monthly_limit', '∞')}\n"
+        + f"Rate limit: {info.get('rate_limit', '∞')}\n"
         + "Features:\n"
         + "• Multi-source search & download\n"
         + "• API key management\n"
@@ -590,6 +573,54 @@ async def cmd_download(message: Message) -> None:
     await _do_download(user, url, message.chat.id, message.bot)
 
 
+@router.message(Command("formats"))
+async def cmd_formats(message: Message) -> None:
+    user = _extract_user_from_message(message)
+    text = message.text or ""
+    parts = text.split(None, 1)
+    url = parts[1] if len(parts) > 1 else ""
+    if not url:
+        bot = await get_bot()
+        if bot:
+            await _send_message(
+                bot,
+                user["chat_id"],
+                "Usage: /formats <url>\nExample: /formats https://youtu.be/xxx",
+                reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
+            )
+        return
+    bot = await get_bot()
+    if not bot:
+        return
+    await _send_message(bot, user["chat_id"], "🔍 Fetching available formats...")
+    try:
+        formats = await dl_list_formats(url)
+    except Exception as exc:
+        logger.error("list_formats failed: %s", exc)
+        formats = []
+    lines = [f"<b>Available Formats</b>", rich_divider(), f"URL: {rich_esc(url[:80])}", ""]
+    if not formats:
+        lines.append("No formats found or extraction failed.")
+    else:
+        for f in formats[:15]:
+            fid = f.get("format_id", "?")
+            ext = f.get("ext", "?")
+            quality = f.get("quality") or f.get("resolution") or "?"
+            vcodec = f.get("vcodec", "none")
+            acodec = f.get("acodec", "none")
+            filesize = f.get("filesize") or f.get("filesize_approx") or 0
+            size_str = f"{filesize / 1024 / 1024:.1f} MB" if filesize else "?"
+            lines.append(f"• {fid} | {ext} | {quality} | {vcodec}/{acodec} | {size_str}")
+    lines.append("")
+    lines.append("Use /download <url> to download with best quality.")
+    await _send_message(
+        bot,
+        user["chat_id"],
+        "\n".join(lines),
+        reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
+    )
+
+
 @router.message(Command("info"))
 async def cmd_info(message: Message) -> None:
     user = _extract_user_from_message(message)
@@ -631,16 +662,25 @@ async def cmd_lyrics(message: Message) -> None:
 @router.message(Command("key"))
 async def cmd_key(message: Message) -> None:
     user = _extract_user_from_message(message)
-    u = _get_or_create_user(user["telegram_id"], user["username"], user["first_name"])
-    keys = u.get("keys", [])
-    lines = [f"<b>Your API Keys ({len(keys)})</b>", rich_divider()]
-    if not keys:
-        lines.append("No keys yet. Create one with /createkey or the button below.")
+    text = message.text or ""
+    parts = text.split(None, 1)
+    key_id = parts[1] if len(parts) > 1 else ""
+    if key_id:
+        await _do_key_detail(user, key_id, message.chat.id, message.bot)
     else:
-        for k in keys[:5]:
-            lines.append(f"• <code>{rich_esc(str(k.get('key', ''))[:12])}...</code> — {k.get('tier', 'free')}")
-    lines.append("")
-    lines.append("Use /createkey to generate a new key.")
+        u = _get_or_create_user(user["telegram_id"], user["username"], user["first_name"])
+        keys = u.get("keys", [])
+        lines = [f"<b>Your API Keys ({len(keys)})</b>", rich_divider()]
+        if not keys:
+            lines.append("No keys yet. Create one with /createkey or the button below.")
+        else:
+            for k in keys[:10]:
+                status = "✅" if k.get("active", True) else "❌"
+                lines.append(f"{status} <code>{rich_esc(str(k.get('key_prefix', k.get('key_id', '')))[:12])}...</code>")
+                lines.append(f"   Tier: {k.get('tier', 'free')} | Scope: {', '.join(k.get('scopes', []))}")
+                lines.append(f"   Requests: {k.get('usage_count', 0)} | Active: {k.get('active', True)}")
+        lines.append("")
+        lines.append("Use /key:view <key_id> for details or /createkey to generate a new key.")
     bot = await get_bot()
     if not bot:
         return
@@ -652,13 +692,34 @@ async def cmd_key(message: Message) -> None:
     )
 
 
+@router.message(Command("key:view"))
+async def cmd_key_view(message: Message) -> None:
+    user = _extract_user_from_message(message)
+    text = message.text or ""
+    parts = text.split(None, 1)
+    key_id = parts[1] if len(parts) > 1 else ""
+    if not key_id:
+        bot = await get_bot()
+        if not bot:
+            return
+        await _send_message(
+            bot,
+            user["chat_id"],
+            "Usage: /key:view <key_id>\nExample: /key:view abc123def456",
+            reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
+        )
+        return
+    await _do_key_detail(user, key_id, message.chat.id, message.bot)
+
+
 @router.message(Command("createkey"))
 async def cmd_createkey(message: Message) -> None:
     user = _extract_user_from_message(message)
     u = _get_or_create_user(user["telegram_id"], user["username"], user["first_name"])
+    tier = u.get("tier", "free")
+    tier_info = get_tier_info(tier)
     try:
-        key = auth_create_key(user["telegram_id"], tier=u.get("tier", "free"))
-        _increment_counter(user["telegram_id"], "key_count", 1)
+        key = auth_create_key(owner_id=user["telegram_id"], scopes=tier_info["scopes"], label=f"Telegram key {user['telegram_id']}")
     except Exception as exc:
         logger.error("create_api_key failed: %s", exc)
         key = None
@@ -669,7 +730,10 @@ async def cmd_createkey(message: Message) -> None:
         await _send_message(
             bot,
             user["chat_id"],
-            f"<b>API Key Created</b>\n{rich_divider()}\n<code>{rich_esc(str(key))}</code>\n\nSave it securely — it won't be shown again.",
+            f"<b>API Key Created</b>\n{rich_divider()}\n<code>{rich_esc(str(key.get('key', '')))}</code>\n"
+            f"Key ID: <code>{rich_esc(str(key.get('key_id', '')))}</code>\n"
+            f"Scopes: {', '.join(key.get('scopes', []))}\n"
+            f"Save it securely — it won't be shown again.",
             reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
         )
     else:
@@ -687,10 +751,16 @@ async def cmd_buy(message: Message) -> None:
     bot = await get_bot()
     if not bot:
         return
+    tiers = list_tiers()
+    lines = ["<b>Upgrade Tier</b>", rich_divider(), "Choose your tier:", ""]
+    for t in tiers:
+        lines.append(f"• {t['tier'].upper()}: {t.get('daily_limit', '∞')}/day, {t.get('monthly_limit', '∞')}/month")
+    lines.append("")
+    lines.append("Contact the owner to upgrade your tier.")
     await _send_message(
         bot,
         user["chat_id"],
-        "<b>Upgrade Tier</b>" + rich_divider() + "Contact the owner to upgrade your tier.",
+        "\n".join(lines),
         reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
     )
 
@@ -704,7 +774,7 @@ async def cmd_status(message: Message) -> None:
     await _send_message(
         bot,
         user["chat_id"],
-        "<b>Bot Status</b>" + rich_divider() + "✅ Online\nSources: YouTube, SoundCloud, Spotify, Apple Music, Deezer, Bandcamp",
+        "<b>Bot Status</b>" + rich_divider() + "✅ Online\nSources: YouTube, SoundCloud, Spotify, Apple Music, Deezer, Bandcamp, TikTok, Instagram, Facebook, Twitter/X, Vimeo, Dailymotion, Audius, JioSaavn",
         reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
     )
 
@@ -714,10 +784,31 @@ async def cmd_sources(message: Message) -> None:
     user = _extract_user_from_message(message)
     sources = list_all_sources()
     lines = ["<b>Supported Platforms</b>", rich_divider()]
-    for s in sources:
-        lines.append(f"• {s}")
+    music = [s for s in sources if s["type"] == "music"]
+    anime = [s for s in sources if s["type"] == "anime"]
+    manga = [s for s in sources if s["type"] == "manga"]
+    media = [s for s in sources if s["type"] == "media"]
+    if music:
+        lines.append("<b>🎵 Music</b>")
+        for s in music:
+            lines.append(f"• {s['name']}")
+    if anime:
+        lines.append("")
+        lines.append("<b>📺 Anime</b>")
+        for s in anime:
+            lines.append(f"• {s['name']}")
+    if manga:
+        lines.append("")
+        lines.append("<b>📖 Manga</b>")
+        for s in manga:
+            lines.append(f"• {s['name']}")
+    if media:
+        lines.append("")
+        lines.append("<b>🎬 Media</b>")
+        for s in media:
+            lines.append(f"• {s['name']}")
     lines.append("")
-    lines.append("Send any URL from these platforms to download.")
+    lines.append("Auto-detection: paste any URL from these platforms in chat and I'll offer to download it.")
     bot = await get_bot()
     if not bot:
         return
@@ -769,7 +860,8 @@ async def cmd_history(message: Message) -> None:
         lines.append("No downloads yet.")
     else:
         for j in jobs[:10]:
-            lines.append(f"• {rich_esc(str(j.get('url', ''))[:60])} — {j.get('status', 'unknown')}")
+            status_icon = "✅" if j.get("status") == "completed" else ("❌" if j.get("status") == "failed" else "⏳")
+            lines.append(f"{status_icon} {rich_esc(str(j.get('url', ''))[:60])} — {j.get('status', 'unknown')}")
     lines.append("")
     lines.append("Use /download <url> to start a new download.")
     await _send_message(
@@ -881,6 +973,7 @@ async def cmd_broadcast(message: Message) -> None:
             reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
         )
         return
+    from auth import _load_users
     users = _load_users()
     count = 0
     for u in users:
@@ -910,6 +1003,7 @@ async def cmd_users(message: Message) -> None:
                 reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
             )
         return
+    from auth import _load_users
     users = _load_users()
     lines = ["<b>All Users</b>", rich_divider(), f"Total: {len(users)}", ""]
     for u in users[:50]:
@@ -938,6 +1032,7 @@ async def cmd_stats(message: Message) -> None:
                 reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
             )
         return
+    from auth import _load_users
     users = _load_users()
     total_downloads = sum(u.get("download_count", 0) for u in users)
     total_keys = sum(len(u.get("keys", [])) for u in users)
@@ -963,7 +1058,7 @@ async def cmd_stats(message: Message) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Feature commands: /batch, /recent, /platforms, auto URL detection
+# Feature commands: /batch, /recent, /platforms, /favorites, /quality, /convert, /top, /ping, /donate, /schedule
 # ---------------------------------------------------------------------------
 
 @router.message(Command("batch"))
@@ -987,7 +1082,8 @@ async def cmd_batch(message: Message) -> None:
     bot = await get_bot()
     if not bot:
         return
-    _increment_counter(user["telegram_id"], "download_count", len(urls))
+    from auth import increment_user_counter
+    increment_user_counter(user["telegram_id"], "download_count", len(urls))
     lines = [f"<b>Batch Download</b>", rich_divider(), f"Queued {len(urls)} URL(s):", ""]
     for u in urls[:10]:
         src = detect_source_from_url(u)
@@ -1016,7 +1112,8 @@ async def cmd_recent(message: Message) -> None:
         lines.append("No recent downloads.")
     else:
         for j in jobs[:10]:
-            lines.append(f"• {rich_esc(str(j.get('url', ''))[:60])} — {j.get('status', 'unknown')}")
+            status_icon = "✅" if j.get("status") == "completed" else ("❌" if j.get("status") == "failed" else "⏳")
+            lines.append(f"{status_icon} {rich_esc(str(j.get('url', ''))[:60])} — {j.get('status', 'unknown')}")
     lines.append("")
     lines.append("Use /batch to download multiple URLs at once.")
     await _send_message(
@@ -1071,11 +1168,10 @@ async def cmd_platforms(message: Message) -> None:
 @router.message(Command("favorites"))
 async def cmd_favorites(message: Message) -> None:
     user = _extract_user_from_message(message)
-    u = _get_or_create_user(user["telegram_id"], user["username"], user["first_name"])
-    favs = u.get("favorites", [])
+    favs = auth_list_favorites(user["telegram_id"])
     lines = [f"<b>Your Favorites ({len(favs)})</b>", rich_divider()]
     if not favs:
-        lines.append("No favorites yet. Use /download <url> and save to favorites, or paste a URL and tap ⭐.")
+        lines.append("No favorites yet. Save URLs from search or paste them here.")
     else:
         for f in favs[:20]:
             lines.append(f"• {rich_esc(str(f.get('title', 'Unknown'))[:60])}")
@@ -1085,11 +1181,15 @@ async def cmd_favorites(message: Message) -> None:
     bot = await get_bot()
     if not bot:
         return
+    buttons = []
+    for f in favs[:5]:
+        buttons.append([_cb_button(f"⭐ {f.get('title', 'Unknown')[:30]}", f"cb:fav:dl:{f.get('url', '')}")])
+    buttons.append([_cb_button("⬅️ Menu", "cb:menu")])
     await _send_message(
         bot,
         user["chat_id"],
         "\n".join(lines),
-        reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
+        reply_markup=_keyboard(buttons),
     )
 
 
@@ -1144,7 +1244,7 @@ async def cmd_convert(message: Message) -> None:
         return
     url = parts[1]
     fmt = parts[2].lower()
-    allowed = {"mp3", "m4a", "opus", "flac", "wav"}
+    allowed = {"mp3", "m4a", "opus", "flac", "wav", "aac", "ogg"}
     if fmt not in allowed:
         bot = await get_bot()
         if not bot:
@@ -1183,7 +1283,7 @@ async def cmd_ping(message: Message) -> None:
     bot = await get_bot()
     if not bot:
         return
-    sent = await bot.send_message(user_id if False else message.chat.id, "🏓 Pinging...")
+    sent = await bot.send_message(chat_id=message.chat.id, text="🏓 Pinging...")
     elapsed = int((_time.time() - start) * 1000)
     await bot.edit_message_text(
         chat_id=message.chat.id,
@@ -1202,6 +1302,49 @@ async def cmd_donate(message: Message) -> None:
         bot,
         user["chat_id"],
         "<b>❤️ Support Videl-Api</b>" + rich_divider() + "Help keep the service running:\n• Upgrade your tier: /buy\n• Share with friends\n• Report bugs and suggest features",
+        reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
+    )
+
+
+@router.message(Command("schedule"))
+async def cmd_schedule(message: Message) -> None:
+    user = _extract_user_from_message(message)
+    text = message.text or ""
+    parts = text.split(None, 2)
+    if len(parts) < 3:
+        bot = await get_bot()
+        if not bot:
+            return
+        await _send_message(
+            bot,
+            user["chat_id"],
+            "<b>Schedule Download</b>" + rich_divider() + "Usage: /schedule <url> <cron>\nExample: /schedule https://youtu.be/xxx \"0 2 * * *\"\nRuns daily at 2 AM UTC.",
+            reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
+        )
+        return
+    url = parts[1]
+    cron = parts[2]
+    try:
+        auth_create_schedule(url=url, cron_expression=cron, user_id=user["telegram_id"])
+    except Exception as exc:
+        logger.error("create_schedule failed: %s", exc)
+        bot = await get_bot()
+        if not bot:
+            return
+        await _send_message(
+            bot,
+            user["chat_id"],
+            f"Failed to schedule download: {rich_esc(str(exc))}",
+            reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
+        )
+        return
+    bot = await get_bot()
+    if not bot:
+        return
+    await _send_message(
+        bot,
+        user["chat_id"],
+        f"<b>Scheduled!</b>" + rich_divider() + f"URL: {rich_esc(url[:60])}\nCron: {cron}\nThe download will run automatically.",
         reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
     )
 
@@ -1257,6 +1400,65 @@ async def cmd_autodetect(message: Message) -> None:
 
 
 # ---------------------------------------------------------------------------
+# API Key Detail View
+# ---------------------------------------------------------------------------
+
+async def _do_key_detail(user: dict, key_id: str, chat_id: int | str, bot: Bot) -> None:
+    """Show detailed view of an API key."""
+    keys = auth_list_keys(user["telegram_id"])
+    key = None
+    for k in keys:
+        if k.get("key_id") == key_id or k.get("key_prefix", "")[:12] == key_id[:12]:
+            key = k
+            break
+    if not key:
+        await _send_message(
+            bot,
+            chat_id,
+            f"❌ Key not found: {rich_esc(key_id)}",
+            reply_markup=_keyboard([[_cb_button("⬅️ Back", "cb:key:list")]]),
+        )
+        return
+
+    usage = auth_get_key_usage(key_id) or {}
+    scopes = key.get("scopes", [])
+    active = key.get("active", True)
+    status_icon = "✅" if active else "❌"
+
+    lines = [
+        f"<b>API Key Details</b>",
+        rich_divider(),
+        f"{status_icon} Status: {'Active' if active else 'Inactive'}",
+        f"Key ID: <code>{rich_esc(str(key.get('key_id', '')))}</code>",
+        f"Prefix: <code>{rich_esc(str(key.get('key_prefix', '')))}</code>",
+        f"Scopes: {', '.join(scopes)}",
+        f"Tier: {key.get('tier', 'free')}",
+        f"Rate Limit: {key.get('rate_limit', 'default')}",
+        f"Total Requests: {usage.get('total_requests', 0)}",
+        f"Last Used: {usage.get('last_used', 'Never')}",
+        f"Created: {key.get('created_at', 'Unknown')[:16]}",
+        f"Expires: {key.get('expires_at', 'Never')[:16] if key.get('expires_at') else 'Never'}",
+        f"Label: {key.get('label', 'None')}",
+        "",
+        f"Full Key: <code>{rich_esc(str(key.get('key', '')))}</code>",
+    ]
+
+    buttons = [
+        [_cb_button("🔄 Rotate", f"cb:key:rotate:{key_id}"), _cb_button("🗑️ Revoke", f"cb:key:revoke:{key_id}")],
+        [_cb_button("🔒 {'Disable' if active else 'Enable'}", f"cb:key:toggle:{key_id}"), _cb_button("✏️ Edit Label", f"cb:key:editlabel:{key_id}")],
+        [_cb_button("📊 Usage Stats", f"cb:key:stats:{key_id}"), _cb_button("🔗 Share", f"cb:key:share:{key_id}")],
+        [_cb_button("⬅️ Back", "cb:key:list")],
+    ]
+
+    await _send_message(
+        bot,
+        chat_id,
+        "\n".join(lines),
+        reply_markup=_keyboard(buttons),
+    )
+
+
+# ---------------------------------------------------------------------------
 # Background download flow
 # ---------------------------------------------------------------------------
 
@@ -1286,7 +1488,8 @@ async def _do_download(user: dict, url: str, chat_id: int | str, bot: Bot, conve
     try:
         job = DownloadJob(url=url, user_id=user["telegram_id"], convert_format=convert_format)
         dl_enqueue_download(job)
-        _increment_counter(user["telegram_id"], "download_count", 1)
+        from auth import increment_user_counter
+        increment_user_counter(user["telegram_id"], "download_count", 1)
     except Exception as exc:
         logger.error("enqueue_download failed: %s", exc)
         await _send_message(
@@ -1416,8 +1619,10 @@ async def cb_keys(callback: CallbackQuery) -> None:
     if not keys:
         lines.append("No keys yet.")
     else:
-        for k in keys[:5]:
-            lines.append(f"• <code>{rich_esc(str(k.get('key', ''))[:12])}...</code> — {k.get('tier', 'free')}")
+        for k in keys[:10]:
+            status = "✅" if k.get("active", True) else "❌"
+            lines.append(f"{status} <code>{rich_esc(str(k.get('key_prefix', k.get('key_id', '')))[:12])}...</code>")
+            lines.append(f"   {k.get('tier', 'free')} | {', '.join(k.get('scopes', []))} | {k.get('usage_count', 0)} reqs")
     bot = await get_bot()
     if not bot:
         return
@@ -1433,12 +1638,19 @@ async def cb_keys(callback: CallbackQuery) -> None:
         )
 
 
+@router.callback_query(F.data == "cb:key:list")
+async def cb_key_list(callback: CallbackQuery) -> None:
+    await cb_keys(callback)
+
+
 @router.callback_query(F.data == "cb:key:create")
 async def cb_key_create(callback: CallbackQuery) -> None:
     user = _extract_user_from_callback(callback)
     u = _get_or_create_user(user["telegram_id"], user["username"], user["first_name"])
+    tier = u.get("tier", "free")
+    tier_info = get_tier_info(tier)
     try:
-        key = auth_create_key(user["telegram_id"], tier=u.get("tier", "free"))
+        key = auth_create_key(owner_id=user["telegram_id"], scopes=tier_info["scopes"], label=f"Telegram key {user['telegram_id']}")
     except Exception as exc:
         logger.error("create_api_key failed: %s", exc)
         key = None
@@ -1453,7 +1665,7 @@ async def cb_key_create(callback: CallbackQuery) -> None:
                 bot,
                 msg.chat.id,
                 msg.message_id,
-                f"<b>API Key Created</b>" + rich_divider() + f"<code>{rich_esc(str(key))}</code>" + "\n\nSave it securely — it won't be shown again.",
+                f"<b>API Key Created</b>" + rich_divider() + f"<code>{rich_esc(str(key.get('key', '')))}</code>" + "\n\nSave it securely — it won't be shown again.",
                 reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
             )
         else:
@@ -1464,6 +1676,61 @@ async def cb_key_create(callback: CallbackQuery) -> None:
                 "Failed to create API key.",
                 reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
             )
+
+
+@router.callback_query(F.data.startswith("cb:key:view:"))
+async def cb_key_view(callback: CallbackQuery) -> None:
+    user = _extract_user_from_callback(callback)
+    key_id = callback.data[len("cb:key:view:"):]
+    bot = await get_bot()
+    if not bot:
+        return
+    await _answer_callback_query(bot, callback.id)
+    await _do_key_detail(user, key_id, user["chat_id"], bot)
+
+
+@router.callback_query(F.data.startswith("cb:key:rotate:"))
+async def cb_key_rotate_detail(callback: CallbackQuery) -> None:
+    user = _extract_user_from_callback(callback)
+    key_id = callback.data[len("cb:key:rotate:"):]
+    bot = await get_bot()
+    if not bot:
+        return
+    try:
+        new_key = auth_rotate_key(owner_id=user["telegram_id"], key_id=key_id)
+    except Exception as exc:
+        logger.error("rotate_api_key failed: %s", exc)
+        new_key = None
+    if new_key:
+        await _answer_callback_query(bot, callback.id, "Key rotated")
+        msg = callback.message
+        if msg:
+            await _edit_message(
+                bot,
+                msg.chat.id,
+                msg.message_id,
+                f"<b>API Key Rotated</b>" + rich_divider() + f"<code>{rich_esc(str(new_key.get('key', '')))}</code>" + "\n\nOld key revoked. Save new key securely.",
+                reply_markup=_keyboard([[_cb_button("⬅️ Back", "cb:key:list")]]),
+            )
+    else:
+        await _answer_callback_query(bot, callback.id, "Failed to rotate key", show_alert=True)
+
+
+@router.callback_query(F.data.startswith("cb:key:revoke:"))
+async def cb_key_revoke_detail(callback: CallbackQuery) -> None:
+    user = _extract_user_from_callback(callback)
+    key_id = callback.data[len("cb:key:revoke:"):]
+    bot = await get_bot()
+    if not bot:
+        return
+    try:
+        auth_revoke_key(owner_id=user["telegram_id"], api_key=key_id)
+    except Exception as exc:
+        logger.error("revoke_api_key failed: %s", exc)
+    await _answer_callback_query(bot, callback.id, "Key revoked")
+    msg = callback.message
+    if msg:
+        await cb_keys(callback)
 
 
 @router.callback_query(F.data == "cb:key:revoke")
@@ -1477,9 +1744,9 @@ async def cb_key_revoke(callback: CallbackQuery) -> None:
             return
         await _answer_callback_query(bot, callback.id, "No keys to revoke", show_alert=True)
         return
-    key_id = keys[0].get("key") or keys[0].get("key_id")
+    key_id = keys[0].get("key_id")
     try:
-        auth_revoke_key(key_id)
+        auth_revoke_key(owner_id=user["telegram_id"], api_key=key_id)
     except Exception as exc:
         logger.error("revoke_api_key failed: %s", exc)
     bot = await get_bot()
@@ -1491,8 +1758,32 @@ async def cb_key_revoke(callback: CallbackQuery) -> None:
         await cb_keys(callback)
 
 
-@router.callback_query(F.data == "cb:key:rotate")
-async def cb_key_rotate(callback: CallbackQuery) -> None:
+@router.callback_query(F.data.startswith("cb:key:toggle:"))
+async def cb_key_toggle_detail(callback: CallbackQuery) -> None:
+    user = _extract_user_from_callback(callback)
+    key_id = callback.data[len("cb:key:toggle:"):]
+    bot = await get_bot()
+    if not bot:
+        return
+    # Get current active state
+    keys = auth_list_keys(user["telegram_id"])
+    key = next((k for k in keys if k.get("key_id") == key_id), None)
+    if not key:
+        await _answer_callback_query(bot, callback.id, "Key not found", show_alert=True)
+        return
+    new_active = not key.get("active", True)
+    try:
+        auth_patch_key(owner_id=user["telegram_id"], key_id=key_id, active=new_active)
+    except Exception as exc:
+        logger.error("patch_api_key failed: %s", exc)
+        await _answer_callback_query(bot, callback.id, "Failed to toggle", show_alert=True)
+        return
+    await _answer_callback_query(bot, callback.id, f"Key {'enabled' if new_active else 'disabled'}")
+    await cb_key_view(callback)
+
+
+@router.callback_query(F.data == "cb:key:toggle")
+async def cb_key_toggle(callback: CallbackQuery) -> None:
     user = _extract_user_from_callback(callback)
     u = _get_or_create_user(user["telegram_id"], user["username"], user["first_name"])
     keys = u.get("keys", [])
@@ -1500,20 +1791,117 @@ async def cb_key_rotate(callback: CallbackQuery) -> None:
         bot = await get_bot()
         if not bot:
             return
-        await _answer_callback_query(bot, callback.id, "No keys to rotate", show_alert=True)
+        await _answer_callback_query(bot, callback.id, "No keys to toggle", show_alert=True)
         return
-    key_id = keys[0].get("key") or keys[0].get("key_id")
-    try:
-        auth_rotate_key(key_id)
-    except Exception as exc:
-        logger.error("rotate_api_key failed: %s", exc)
+    key_id = keys[0].get("key_id")
+    # Create a fake callback data for the detail handler
+    callback.data = f"cb:key:toggle:{key_id}"
+    await cb_key_toggle_detail(callback)
+
+
+@router.callback_query(F.data.startswith("cb:key:editlabel:"))
+async def cb_key_edit_label(callback: CallbackQuery) -> None:
+    user = _extract_user_from_callback(callback)
+    key_id = callback.data[len("cb:key:editlabel:"):]
     bot = await get_bot()
     if not bot:
         return
-    await _answer_callback_query(bot, callback.id, "Key rotated")
+    await _answer_callback_query(bot, callback.id, "Use /key:edit <key_id> <label>", show_alert=True)
+
+
+@router.callback_query(F.data.startswith("cb:key:stats:"))
+async def cb_key_stats(callback: CallbackQuery) -> None:
+    user = _extract_user_from_callback(callback)
+    key_id = callback.data[len("cb:key:stats:"):]
+    usage = auth_get_key_usage(key_id) or {}
+    bot = await get_bot()
+    if not bot:
+        return
+    await _answer_callback_query(bot, callback.id)
     msg = callback.message
     if msg:
-        await cb_keys(callback)
+        await _edit_message(
+            bot,
+            msg.chat.id,
+            msg.message_id,
+            f"<b>Key Usage Stats</b>" + rich_divider() + f"Key ID: <code>{rich_esc(key_id)}</code>\nTotal Requests: {usage.get('total_requests', 0)}\nLast Used: {usage.get('last_used', 'Never')}\nCreated: {usage.get('created_at', 'Unknown')[:16]}",
+            reply_markup=_keyboard([[_cb_button("⬅️ Back", f"cb:key:view:{key_id}")]]),
+        )
+
+
+@router.callback_query(F.data.startswith("cb:key:share:"))
+async def cb_key_share(callback: CallbackQuery) -> None:
+    user = _extract_user_from_callback(callback)
+    key_id = callback.data[len("cb:key:share:"):]
+    bot = await get_bot()
+    if not bot:
+        return
+    try:
+        share = auth_create_key_share(key_id=key_id, expires_in_hours=24)
+    except Exception as exc:
+        logger.error("create_key_share failed: %s", exc)
+        share = None
+    if share:
+        await _answer_callback_query(bot, callback.id, "Share link created")
+        msg = callback.message
+        if msg:
+            await _edit_message(
+                bot,
+                msg.chat.id,
+                msg.message_id,
+                f"<b>Key Share Link</b>" + rich_divider() + f"URL: {rich_esc(share.get('share_url', ''))}\nExpires: {share.get('expires_at', 'Unknown')[:16]}\nMax Uses: {share.get('max_uses', 'Unlimited')}",
+                reply_markup=_keyboard([[_cb_button("⬅️ Back", f"cb:key:view:{key_id}")]]),
+            )
+    else:
+        await _answer_callback_query(bot, callback.id, "Failed to create share", show_alert=True)
+
+
+@router.callback_query(F.data == "cb:key:share")
+async def cb_key_share_list(callback: CallbackQuery) -> None:
+    user = _extract_user_from_callback(callback)
+    u = _get_or_create_user(user["telegram_id"], user["username"], user["first_name"])
+    keys = u.get("keys", [])
+    if not keys:
+        bot = await get_bot()
+        if not bot:
+            return
+        await _answer_callback_query(bot, callback.id, "No keys to share", show_alert=True)
+        return
+    key_id = keys[0].get("key_id")
+    callback.data = f"cb:key:share:{key_id}"
+    await cb_key_share(callback)
+
+
+@router.callback_query(F.data == "cb:key:usage")
+async def cb_key_usage(callback: CallbackQuery) -> None:
+    user = _extract_user_from_callback(callback)
+    u = _get_or_create_user(user["telegram_id"], user["username"], user["first_name"])
+    keys = u.get("keys", [])
+    if not keys:
+        bot = await get_bot()
+        if not bot:
+            return
+        await _answer_callback_query(bot, callback.id, "No keys", show_alert=True)
+        return
+    key_id = keys[0].get("key_id")
+    callback.data = f"cb:key:stats:{key_id}"
+    await cb_key_stats(callback)
+
+
+@router.callback_query(F.data == "cb:key:edit")
+async def cb_key_edit(callback: CallbackQuery) -> None:
+    user = _extract_user_from_callback(callback)
+    u = _get_or_create_user(user["telegram_id"], user["username"], user["first_name"])
+    keys = u.get("keys", [])
+    if not keys:
+        bot = await get_bot()
+        if not bot:
+            return
+        await _answer_callback_query(bot, callback.id, "No keys to edit", show_alert=True)
+        return
+    key_id = keys[0].get("key_id")
+    callback.data = f"cb:key:view:{key_id}"
+    await cb_key_view(callback)
 
 
 @router.callback_query(F.data == "cb:buy")
@@ -1606,6 +1994,24 @@ async def cb_lyrics(callback: CallbackQuery) -> None:
         )
 
 
+@router.callback_query(F.data == "cb:formats")
+async def cb_formats(callback: CallbackQuery) -> None:
+    user = _extract_user_from_callback(callback)
+    bot = await get_bot()
+    if not bot:
+        return
+    await _answer_callback_query(bot, callback.id)
+    msg = callback.message
+    if msg:
+        await _edit_message(
+            bot,
+            msg.chat.id,
+            msg.message_id,
+            "<b>Formats</b>" + rich_divider() + "Use /formats <url> to list available download formats.",
+            reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
+        )
+
+
 @router.callback_query(F.data == "cb:status")
 async def cb_status(callback: CallbackQuery) -> None:
     user = _extract_user_from_callback(callback)
@@ -1619,7 +2025,7 @@ async def cb_status(callback: CallbackQuery) -> None:
             bot,
             msg.chat.id,
             msg.message_id,
-            "<b>Bot Status</b>" + rich_divider() + "✅ Online\nSources: YouTube, SoundCloud, Spotify, Apple Music, Deezer, Bandcamp",
+            "<b>Bot Status</b>" + rich_divider() + "✅ Online\nSources: YouTube, SoundCloud, Spotify, Apple Music, Deezer, Bandcamp, TikTok, Instagram, Facebook, Twitter/X, Vimeo, Dailymotion, Audius, JioSaavn",
             reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
         )
 
@@ -1630,7 +2036,7 @@ async def cb_sources(callback: CallbackQuery) -> None:
     sources = list_all_sources()
     lines = ["<b>Supported Platforms</b>", rich_divider()]
     for s in sources:
-        lines.append(f"• {s}")
+        lines.append(f"• {s['name']}")
     bot = await get_bot()
     if not bot:
         return
@@ -1726,7 +2132,8 @@ async def cb_history(callback: CallbackQuery) -> None:
         lines.append("No downloads yet.")
     else:
         for j in jobs[:10]:
-            lines.append(f"• {rich_esc(str(j.get('url', ''))[:60])} — {j.get('status', 'unknown')}")
+            status_icon = "✅" if j.get("status") == "completed" else ("❌" if j.get("status") == "failed" else "⏳")
+            lines.append(f"{status_icon} {rich_esc(str(j.get('url', ''))[:60])} — {j.get('status', 'unknown')}")
     msg = callback.message
     if msg:
         await _edit_message(
@@ -1741,8 +2148,7 @@ async def cb_history(callback: CallbackQuery) -> None:
 @router.callback_query(F.data == "cb:favorites")
 async def cb_favorites(callback: CallbackQuery) -> None:
     user = _extract_user_from_callback(callback)
-    u = _get_or_create_user(user["telegram_id"], user["username"], user["first_name"])
-    favs = u.get("favorites", [])
+    favs = auth_list_favorites(user["telegram_id"])
     lines = [f"<b>Your Favorites ({len(favs)})</b>", rich_divider()]
     if not favs:
         lines.append("No favorites yet.")
@@ -1796,6 +2202,60 @@ async def cb_quality(callback: CallbackQuery) -> None:
         )
 
 
+@router.callback_query(F.data.startswith("cb:quality:"))
+async def cb_quality_select(callback: CallbackQuery) -> None:
+    user = _extract_user_from_callback(callback)
+    quality = callback.data[len("cb:quality:"):]
+    valid = {"best", "high", "medium", "low"}
+    if quality not in valid:
+        bot = await get_bot()
+        if not bot:
+            return
+        await _answer_callback_query(bot, callback.id, "Invalid quality", show_alert=True)
+        return
+    u = _get_or_create_user(user["telegram_id"], user["username"], user["first_name"])
+    u["download_quality"] = quality
+    from auth import update_user
+    update_user(u.get("id", ""), download_quality=quality)
+    quality_map = {
+        "best": "🟢 Best Quality",
+        "high": "🟡 High Quality",
+        "medium": "🟠 Medium Quality",
+        "low": "🔴 Low Quality (audio only)",
+    }
+    bot = await get_bot()
+    if not bot:
+        return
+    await _answer_callback_query(bot, callback.id, f"Quality set to {quality_map[quality]}")
+    msg = callback.message
+    if msg:
+        await _edit_message(
+            bot,
+            msg.chat.id,
+            msg.message_id,
+            f"<b>Download Quality</b>" + rich_divider() + f"Current: {quality_map[quality]}\n\nQuality saved for future downloads.",
+            reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
+        )
+
+
+@router.callback_query(F.data == "cb:schedule")
+async def cb_schedule(callback: CallbackQuery) -> None:
+    user = _extract_user_from_callback(callback)
+    bot = await get_bot()
+    if not bot:
+        return
+    await _answer_callback_query(bot, callback.id)
+    msg = callback.message
+    if msg:
+        await _edit_message(
+            bot,
+            msg.chat.id,
+            msg.message_id,
+            "<b>Schedule Download</b>" + rich_divider() + "Usage: /schedule <url> <cron>\nExample: /schedule https://youtu.be/xxx \"0 2 * * *\"",
+            reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
+        )
+
+
 @router.callback_query(F.data == "cb:admin")
 async def cb_admin(callback: CallbackQuery) -> None:
     user = _extract_user_from_callback(callback)
@@ -1829,6 +2289,7 @@ async def cb_admin_users(callback: CallbackQuery) -> None:
             return
         await _answer_callback_query(bot, callback.id, "⛔ Owner-only", show_alert=True)
         return
+    from auth import _load_users
     users = _load_users()
     lines = ["<b>All Users</b>", rich_divider(), f"Total: {len(users)}", ""]
     for u in users[:50]:
@@ -1848,6 +2309,11 @@ async def cb_admin_users(callback: CallbackQuery) -> None:
         )
 
 
+@router.callback_query(F.data == "cb:admin:allusers")
+async def cb_admin_allusers(callback: CallbackQuery) -> None:
+    await cb_admin_users(callback)
+
+
 @router.callback_query(F.data == "cb:admin:stats")
 async def cb_admin_stats(callback: CallbackQuery) -> None:
     user = _extract_user_from_callback(callback)
@@ -1857,6 +2323,7 @@ async def cb_admin_stats(callback: CallbackQuery) -> None:
             return
         await _answer_callback_query(bot, callback.id, "⛔ Owner-only", show_alert=True)
         return
+    from auth import _load_users
     users = _load_users()
     total_downloads = sum(u.get("download_count", 0) for u in users)
     total_keys = sum(len(u.get("keys", [])) for u in users)
@@ -1912,7 +2379,7 @@ async def cb_admin_keys(callback: CallbackQuery) -> None:
     bot = await get_bot()
     if not bot:
         return
-    await _answer_callback_query(bot, callback.id, "Key management via /key")
+    await _answer_callback_query(bot, callback.id, "Key management via /keys")
 
 
 @router.callback_query(F.data == "cb:admin:system")
@@ -1930,45 +2397,21 @@ async def cb_admin_system(callback: CallbackQuery) -> None:
     await _answer_callback_query(bot, callback.id, "System info coming soon")
 
 
-@router.callback_query(F.data.startswith("cb:quality:"))
-async def cb_quality_select(callback: CallbackQuery) -> None:
-    user = _extract_user_from_callback(callback)
-    quality = callback.data[len("cb:quality:"):]
-    valid = {"best", "high", "medium", "low"}
-    if quality not in valid:
-        bot = await get_bot()
-        if not bot:
-            return
-        await _answer_callback_query(bot, callback.id, "Invalid quality", show_alert=True)
-        return
-    u = _get_or_create_user(user["telegram_id"], user["username"], user["first_name"])
-    u["download_quality"] = quality
-    _set_user_field(user["telegram_id"], "download_quality", quality)
-    quality_map = {
-        "best": "🟢 Best Quality",
-        "high": "🟡 High Quality",
-        "medium": "🟠 Medium Quality",
-        "low": "🔴 Low Quality (audio only)",
-    }
-    bot = await get_bot()
-    if not bot:
-        return
-    await _answer_callback_query(bot, callback.id, f"Quality set to {quality_map[quality]}")
-    msg = callback.message
-    if msg:
-        await _edit_message(
-            bot,
-            msg.chat.id,
-            msg.message_id,
-            f"<b>Download Quality</b>" + rich_divider() + f"Current: {quality_map[quality]}\n\nQuality saved for future downloads.",
-            reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
-        )
-
-
 @router.callback_query(F.data.startswith("cb:dl:"))
 async def cb_download_url(callback: CallbackQuery) -> None:
     user = _extract_user_from_callback(callback)
     url = callback.data[len("cb:dl:"):]
+    bot = await get_bot()
+    if not bot:
+        return
+    await _answer_callback_query(bot, callback.id, "Download started")
+    await _do_download(user, url, user["chat_id"], bot)
+
+
+@router.callback_query(F.data.startswith("cb:fav:dl:"))
+async def cb_fav_download(callback: CallbackQuery) -> None:
+    user = _extract_user_from_callback(callback)
+    url = callback.data[len("cb:fav:dl:"):]
     bot = await get_bot()
     if not bot:
         return
@@ -2122,15 +2565,16 @@ async def set_bot_commands() -> None:
     bot = await get_bot()
     if not bot:
         return
-    from aiogram.types import BotCommand
     commands = [
         BotCommand(command="start", description="Welcome & main menu"),
         BotCommand(command="help", description="Show help"),
         BotCommand(command="search", description="Search media"),
         BotCommand(command="download", description="Download media"),
+        BotCommand(command="formats", description="List formats"),
         BotCommand(command="info", description="Track info"),
         BotCommand(command="lyrics", description="Search lyrics"),
         BotCommand(command="key", description="Manage API keys"),
+        BotCommand(command="key:view", description="View key details"),
         BotCommand(command="createkey", description="Create API key"),
         BotCommand(command="buy", description="Upgrade tier"),
         BotCommand(command="status", description="Bot status"),
@@ -2154,6 +2598,7 @@ async def set_bot_commands() -> None:
         BotCommand(command="top", description="Trending search"),
         BotCommand(command="ping", description="Check bot latency"),
         BotCommand(command="donate", description="Support the project"),
+        BotCommand(command="schedule", description="Schedule download"),
     ]
     try:
         await bot.set_my_commands(commands)
