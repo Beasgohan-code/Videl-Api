@@ -1,16 +1,14 @@
 """
-Videl-Api Telegram Bot
-aiogram 3.x Dispatcher with Router pattern.
-Multi-source media download bot: 1000+ sites via yt-dlp.
-Full API key control from Telegram: create, list, view, edit, toggle, share, rotate.
+Videl-Api Telegram Bot — Rich Text UI Edition
+aiogram 3.x Dispatcher + Router with aiogram.utils.markdown rich text.
+Multi-source media download bot with full API key control.
+Native acceleration: Rust (PyO3) API key crypto + C scraper core via ctypes.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-import os
 import re
 import time
 import traceback
@@ -31,6 +29,10 @@ from aiogram.types import (
     PreCheckoutQuery,
     Update,
     BotCommand,
+)
+from aiogram.utils.markdown import (
+    bold, italic, code, pre, text, text_link, text_mention,
+    underline, strikethrough, blockquote,
 )
 
 from config import settings, list_all_sources, MUSIC_SOURCES, ALL_SOURCES, search_prefix_for
@@ -78,7 +80,25 @@ from auth import (
     create_key_share as auth_create_key_share,
     list_key_shares as auth_list_key_shares,
     write_audit_log as auth_write_audit_log,
+    increment_user_counter,
     USERS_FILE,
+    _load_users,
+)
+from native_bindings import (
+    make_key as rust_make_key,
+    make_token as rust_make_token,
+    hash_key as rust_hash_key,
+    verify_key_hash as rust_verify_key_hash,
+    build_key_record as rust_build_key_record,
+    check_quota as rust_check_quota,
+    consume_quota as rust_consume_quota,
+    detect_source as c_detect_source,
+    is_playlist as c_is_playlist,
+    calc_progress as c_calc_progress,
+    calc_speed as c_calc_speed,
+    format_bytes as c_format_bytes,
+    extract_youtube_id as c_extract_youtube_id,
+    version as c_version,
 )
 
 logger = logging.getLogger("videl.telegram_bot")
@@ -116,7 +136,7 @@ async def get_bot() -> Optional[Bot]:
             default=DefaultBotProperties(parse_mode=ParseMode.HTML),
         )
         _bot_initialized = True
-        logger.info("Telegram Bot (aiogram) initialized")
+        logger.info("Telegram Bot (aiogram) initialized with Rich Text UI")
         return _bot
 
 
@@ -124,15 +144,11 @@ async def get_bot() -> Optional[Bot]:
 # User / tier helpers
 # ---------------------------------------------------------------------------
 
-def _get_user(telegram_id: int) -> Optional[dict]:
-    return get_user_by_telegram(telegram_id)
-
-
 def _get_or_create_user(telegram_id: int, username: str = "", first_name: str = "") -> dict:
-    from auth import _load_users, _save_users, create_user
     u = get_user_by_telegram(telegram_id)
     if u:
         return u
+    from auth import create_user
     return create_user(telegram_id=telegram_id, username=username, first_name=first_name)
 
 
@@ -145,7 +161,7 @@ def _is_admin(telegram_id: int) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# URL detection (expanded sources)
+# URL detection (expanded sources, accelerated with C core)
 # ---------------------------------------------------------------------------
 
 URL_PATTERN = re.compile(
@@ -192,18 +208,162 @@ def detect_urls(text: str) -> list[str]:
 
 
 def detect_source_from_url(url: str) -> str:
-    for domain, name in SUPPORTED_DOMAINS.items():
-        if domain in url:
-            return name
-    return "Unknown"
+    """Accelerated source detection using C scraper core."""
+    idx, name = c_detect_source(url)
+    return name
 
 
 def is_playlist_url(url: str) -> bool:
-    return "playlist" in url or "list=" in url
+    return c_is_playlist(url)
 
 
 # ---------------------------------------------------------------------------
-# UI helpers (Richgram-style, no credits)
+# Rich Text UI helpers (aiogram.utils.markdown)
+# ---------------------------------------------------------------------------
+
+def rt_welcome(first_name: str, role: str) -> str:
+    """Rich text welcome message."""
+    return str(text(
+        bold("Welcome, "), text(first_name, "!"),
+        "",
+        bold("Role: "), text(role),
+        "",
+        italic("Multi-source media download bot with full API key control."),
+        "",
+        bold("Quick commands:"),
+        code("/search <query>"), " — search media",
+        code("/download <url>"), " — download media",
+        code("/info <url>"), " — track info",
+        code("/formats <url>"), " — list formats",
+        code("/keys"), " — manage API keys",
+        separator="\n",
+    ))
+
+
+def rt_help(is_admin: bool = False) -> str:
+    """Rich text help message."""
+    parts = [
+        bold("Videl-Api Bot Commands"),
+        "",
+        code("/start"), " — Welcome & main menu",
+        code("/help"), " — Show this help",
+        code("/search <query>"), " — Search media across sources",
+        code("/download <url>"), " — Download media file",
+        code("/info <url>"), " — Get track/album info",
+        code("/formats <url>"), " — List available formats",
+        code("/lyrics <query>"), " — Search lyrics",
+        code("/keys"), " — Manage your API keys",
+        code("/key:view <id>"), " — View key details",
+        code("/createkey"), " — Create a new API key",
+        code("/buy"), " — Upgrade your tier",
+        code("/status"), " — Bot status",
+        code("/sources"), " — Supported platforms",
+        code("/settings"), " — Bot settings",
+        code("/playlist"), " — Playlist download",
+        code("/history"), " — Download history",
+        code("/favorites"), " — Your saved favorites",
+        code("/quality"), " — Set download quality",
+        code("/convert <url> <fmt>"), " — Convert audio format",
+        code("/top <query>"), " — Trending search",
+        code("/ping"), " — Check bot latency",
+        code("/donate"), " — Support the project",
+        code("/schedule <url> <cron>"), " — Schedule recurring download",
+    ]
+    if is_admin:
+        parts.extend([
+            "",
+            bold("Owner Commands:"),
+            code("/admin"), " — Admin panel",
+            code("/broadcast <text>"), " — Broadcast to all users",
+            code("/users"), " — List all users",
+            code("/stats"), " — Bot statistics",
+        ])
+    return str(text(*parts, separator="\n"))
+
+
+def rt_tier(tier: str) -> str:
+    """Rich text tier message."""
+    info = get_tier_info(tier)
+    return str(text(
+        bold("Your Tier: "), text(tier.upper()),
+        "",
+        bold("Daily limit: "), text(str(info.get("daily_limit", "∞"))),
+        bold("Monthly limit: "), text(str(info.get("monthly_limit", "∞"))),
+        bold("Rate limit: "), text(str(info.get("rate_limit", "∞"))),
+        "",
+        italic("Features: Multi-source search & download • API key management • Download history"),
+        separator="\n",
+    ))
+
+
+def rt_key_detail(key: dict, usage: dict) -> str:
+    """Rich text API key detail."""
+    active = key.get("active", True)
+    status_icon = "✅" if active else "❌"
+    full_key = key.get("key", key.get("key_prefix", ""))
+    return str(text(
+        bold("API Key Details"),
+        "",
+        text(status_icon, " Status: ", "Active" if active else "Inactive"),
+        text("Key ID: ", code(key.get("key_id", ""))),
+        text("Prefix: ", code(key.get("key_prefix", ""))),
+        text("Scopes: ", text(", ".join(key.get("scopes", [])))),
+        text("Tier: ", text(key.get("tier", "free"))),
+        text("Rate Limit: ", text(str(key.get("rate_limit", "default")))),
+        text("Total Requests: ", text(str(usage.get("total_requests", 0)))),
+        text("Last Used: ", text(usage.get("last_used", "Never"))),
+        text("Created: ", text(str(key.get("created_at", ""))[:16])),
+        text("Expires: ", text(str(key.get("expires_at", ""))[:16] if key.get("expires_at") else "Never")),
+        text("Label: ", text(key.get("label", "None"))),
+        "",
+        bold("Full Key:"),
+        code(full_key),
+        italic("Save it securely — it won't be shown again."),
+        separator="\n",
+    ))
+
+
+def rt_download_started(url: str, fmt: Optional[str] = None) -> str:
+    """Rich text download started message."""
+    parts = [bold("Download Started"), ""]
+    parts.append(text("URL: ", code(url[:80])))
+    parts.append(text("Status: ", text("Queued")))
+    if fmt:
+        parts.append(text("Format: ", text(fmt)))
+    return str(text(*parts, separator="\n"))
+
+
+def rt_search_results(query: str, results: list) -> str:
+    """Rich text search results."""
+    parts = [bold("Search Results"), ""]
+    parts.append(text("Query: ", code(query)))
+    parts.append("")
+    if not results:
+        parts.append(italic("No results found."))
+    else:
+        for i, r in enumerate(results[:10], 1):
+            title = r.get("title", "Unknown")
+            parts.append(text(f"{i}. ", text(title[:70])))
+    parts.append("")
+    parts.append(text("Use ", code("/download <url>"), " to download a result."))
+    return str(text(*parts, separator="\n"))
+
+
+def rt_stats(total_users: int, total_downloads: int, total_keys: int, total_gb: float) -> str:
+    """Rich text statistics."""
+    return str(text(
+        bold("Bot Statistics"),
+        "",
+        text("Total Users: ", text(str(total_users))),
+        text("Total Downloads: ", text(str(total_downloads))),
+        text("Total API Keys: ", text(str(total_keys))),
+        text("Total Data: ", text(f"{total_gb:.2f} GB")),
+        separator="\n",
+    ))
+
+
+# ---------------------------------------------------------------------------
+# Keyboard builders (Rich Text style buttons)
 # ---------------------------------------------------------------------------
 
 def _cb_button(text: str, callback_data: str) -> InlineKeyboardButton:
@@ -216,35 +376,6 @@ def _url_button(text: str, url: str) -> InlineKeyboardButton:
 
 def _keyboard(rows: list[list[InlineKeyboardButton]]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def rich_esc(text: str) -> str:
-    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-
-
-def rich_heading(text: str, level: int = 1) -> str:
-    return f"<b>{rich_esc(text)}</b>\n"
-
-
-def rich_divider(char: str = "─", length: int = 24) -> str:
-    return f"<code>{char * length}</code>\n"
-
-
-def rich_kv_table(rows: list[tuple[str, str]]) -> str:
-    lines = []
-    for k, v in rows:
-        lines.append(f"<b>{rich_esc(k)}:</b> <code>{rich_esc(str(v))}</code>")
-    return "\n".join(lines) + "\n"
-
-
-def rich_button(text: str, callback_data: str | None = None, url: str | None = None, style: str = "primary") -> InlineKeyboardButton:
-    if url:
-        return InlineKeyboardButton(text=text, url=url)
-    return InlineKeyboardButton(text=text, callback_data=callback_data or "cb:noop")
-
-
-def rich_section(title: str, body: str, icon: str = "🔸") -> str:
-    return f"{icon} <b>{rich_esc(title)}</b>\n{rich_esc(body)}\n"
 
 
 def main_menu_keyboard(is_admin: bool = False) -> InlineKeyboardMarkup:
@@ -298,108 +429,29 @@ def settings_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
-def build_welcome_message(first_name: str, is_admin: bool = False, is_owner: bool = False) -> str:
-    role = "Owner" if is_owner else ("Admin" if is_admin else "Free")
-    lines = [
-        f"<b>Welcome, {rich_esc(first_name)}!</b>",
-        rich_divider(),
-        f"Role: {role}",
-        "Multi-source media download bot with full API key control.",
-        "Use the buttons below or send commands:",
-        "/search <query> — search media",
-        "/download <url> — download media",
-        "/info <url> — track info",
-        "/formats <url> — list available formats",
-        "/batch <url1> <url2> — batch download",
-        "/keys — manage API keys",
-        "/recent — recent downloads",
-        "/platforms — supported platforms",
-        "/favorites — saved favorites",
-        "/quality — download quality",
-        "/ping — bot latency",
-        "/donate — support project",
-    ]
-    return "\n".join(lines)
-
-
-def build_help_message(is_admin: bool = False, is_owner: bool = False) -> str:
-    lines = [
-        "<b>Videl-Api Bot Commands</b>",
-        rich_divider(),
-        "/start — Welcome & main menu",
-        "/help — Show this help",
-        "/search <query> — Search media across sources",
-        "/download <url> — Download media file",
-        "/info <url> — Get track/album info",
-        "/formats <url> — List available formats",
-        "/lyrics <query> — Search lyrics",
-        "/keys — Manage your API keys",
-        "/key:view <key_id> — View key details",
-        "/createkey — Create a new API key",
-        "/buy — Upgrade your tier",
-        "/status — Bot status",
-        "/sources — Supported platforms",
-        "/settings — Bot settings",
-        "/playlist — Playlist download",
-        "/history — Download history",
-        "/notify — Notification settings",
-        "/feedback — Send feedback",
-        "/language — Change language",
-        "/favorites — Your saved favorites",
-        "/quality — Set download quality",
-        "/convert <url> <fmt> — Convert audio format",
-        "/top <query> — Trending search",
-        "/ping — Check bot latency",
-        "/donate — Support the project",
-        "/schedule <url> <cron> — Schedule recurring download",
-        "/users — List users (owner)",
-        "/stats — Bot statistics (owner)",
-        "/batch <urls...> — Batch download",
-        "/recent — Recent downloads",
-        "/platforms — Supported platforms",
-    ]
-    if is_admin or is_owner:
-        lines.extend([
-            "",
-            "<b>Owner Commands</b>",
-            rich_divider(),
-            "/admin — Admin panel",
-            "/broadcast <text> — Broadcast to all users",
-            "/users — List all users",
-            "/stats — Bot statistics",
-        ])
-    return "\n".join(lines)
-
-
-def build_tier_message(tier: str, is_admin: bool = False) -> str:
-    info = get_tier_info(tier)
-    return (
-        f"<b>Your Tier: {tier.upper()}</b>\n"
-        + rich_divider()
-        + f"Daily limit: {info.get('daily_limit', '∞')}\n"
-        + f"Monthly limit: {info.get('monthly_limit', '∞')}\n"
-        + f"Rate limit: {info.get('rate_limit', '∞')}\n"
-        + "Features:\n"
-        + "• Multi-source search & download\n"
-        + "• API key management\n"
-        + "• Download history\n"
-    )
+def quality_keyboard(current: str = "best") -> InlineKeyboardMarkup:
+    marks = {"best": "🟢", "high": "🟡", "medium": "🟠", "low": "🔴"}
+    return _keyboard([
+        [_cb_button(f"{marks['best']} Best", "cb:quality:best"), _cb_button(f"{marks['high']} High", "cb:quality:high")],
+        [_cb_button(f"{marks['medium']} Medium", "cb:quality:medium"), _cb_button(f"{marks['low']} Low", "cb:quality:low")],
+        [_cb_button("⬅️ Menu", "cb:menu")],
+    ])
 
 
 # ---------------------------------------------------------------------------
 # Message helpers
 # ---------------------------------------------------------------------------
 
-async def _send_message(bot: Bot, chat_id: int | str, text: str, reply_markup=None, parse_mode=ParseMode.HTML) -> None:
+async def _send_message(bot: Bot, chat_id: int | str, text_str: str, reply_markup=None, parse_mode=ParseMode.HTML) -> None:
     try:
-        await bot.send_message(chat_id=chat_id, text=text, reply_markup=reply_markup, parse_mode=parse_mode)
+        await bot.send_message(chat_id=chat_id, text=text_str, reply_markup=reply_markup, parse_mode=parse_mode)
     except Exception as exc:
         logger.error("send_message failed: %s", exc)
 
 
-async def _edit_message(bot: Bot, chat_id: int | str, message_id: int, text: str, reply_markup=None) -> None:
+async def _edit_message(bot: Bot, chat_id: int | str, message_id: int, text_str: str, reply_markup=None) -> None:
     try:
-        await bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text, reply_markup=reply_markup, parse_mode=ParseMode.HTML)
+        await bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text_str, reply_markup=reply_markup, parse_mode=ParseMode.HTML)
     except Exception as exc:
         logger.error("edit_message_text failed: %s", exc)
 
@@ -411,14 +463,14 @@ async def _send_invoice(bot: Bot, chat_id: int | str, **kwargs) -> None:
         logger.error("send_invoice failed: %s", exc)
 
 
-async def _send_owner_message(bot: Bot, text: str) -> None:
+async def _send_owner_message(bot: Bot, text_str: str) -> None:
     owner_id = settings.telegram_bot_owner_id
     if owner_id:
-        await _send_message(bot, owner_id, text)
+        await _send_message(bot, owner_id, text_str)
 
 
-async def _send_owner_log(bot: Bot, text: str) -> None:
-    await _send_owner_message(bot, f"<b>Bot Log:</b>\n{rich_esc(text)}")
+async def _send_owner_log(bot: Bot, text_str: str) -> None:
+    await _send_owner_message(bot, f"<b>Bot Log:</b>\n{text_str}")
 
 
 async def _answer_callback_query(bot: Bot, callback_query_id: str, text: Optional[str] = None, show_alert: bool = False) -> None:
@@ -493,13 +545,14 @@ async def cmd_start(message: Message) -> None:
     _get_or_create_user(user["telegram_id"], user["username"], user["first_name"])
     is_admin = _is_admin(user["telegram_id"])
     is_owner = _is_owner(user["telegram_id"])
+    role = "Owner" if is_owner else ("Admin" if is_admin else "Free")
     bot = await get_bot()
     if not bot:
         return
     await _send_message(
         bot,
         user["chat_id"],
-        build_welcome_message(user["first_name"], is_admin, is_owner),
+        rt_welcome(user["first_name"], role),
         reply_markup=main_menu_keyboard(is_admin),
     )
 
@@ -508,14 +561,13 @@ async def cmd_start(message: Message) -> None:
 async def cmd_help(message: Message) -> None:
     user = _extract_user_from_message(message)
     is_admin = _is_admin(user["telegram_id"])
-    is_owner = _is_owner(user["telegram_id"])
     bot = await get_bot()
     if not bot:
         return
     await _send_message(
         bot,
         user["chat_id"],
-        build_help_message(is_admin, is_owner),
+        rt_help(is_admin),
         reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
     )
 
@@ -530,7 +582,7 @@ async def cmd_tier(message: Message) -> None:
     await _send_message(
         bot,
         user["chat_id"],
-        build_tier_message(u.get("tier", "free"), _is_admin(user["telegram_id"])),
+        rt_tier(u.get("tier", "free")),
         reply_markup=tier_keyboard(),
     )
 
@@ -547,7 +599,7 @@ async def cmd_search(message: Message) -> None:
             await _send_message(
                 bot,
                 user["chat_id"],
-                "Usage: /search <query>\nExample: /search never gonna give you up",
+                "Usage: " + code("/search <query>") + "\nExample: " + code("/search never gonna give you up"),
                 reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
             )
         return
@@ -566,7 +618,7 @@ async def cmd_download(message: Message) -> None:
             await _send_message(
                 bot,
                 user["chat_id"],
-                "Usage: /download <url>\nExample: /download https://youtu.be/xxx",
+                "Usage: " + code("/download <url>") + "\nExample: " + code("/download https://youtu.be/xxx"),
                 reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
             )
         return
@@ -585,22 +637,22 @@ async def cmd_formats(message: Message) -> None:
             await _send_message(
                 bot,
                 user["chat_id"],
-                "Usage: /formats <url>\nExample: /formats https://youtu.be/xxx",
+                "Usage: " + code("/formats <url>") + "\nExample: " + code("/formats https://youtu.be/xxx"),
                 reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
             )
         return
     bot = await get_bot()
     if not bot:
         return
-    await _send_message(bot, user["chat_id"], "🔍 Fetching available formats...")
+    await _send_message(bot, user["chat_id"], italic("🔍 Fetching available formats..."))
     try:
         formats = await dl_list_formats(url)
     except Exception as exc:
         logger.error("list_formats failed: %s", exc)
         formats = []
-    lines = [f"<b>Available Formats</b>", rich_divider(), f"URL: {rich_esc(url[:80])}", ""]
+    lines = [bold("Available Formats"), "", text("URL: ", code(url[:80])), ""]
     if not formats:
-        lines.append("No formats found or extraction failed.")
+        lines.append(italic("No formats found or extraction failed."))
     else:
         for f in formats[:15]:
             fid = f.get("format_id", "?")
@@ -609,14 +661,14 @@ async def cmd_formats(message: Message) -> None:
             vcodec = f.get("vcodec", "none")
             acodec = f.get("acodec", "none")
             filesize = f.get("filesize") or f.get("filesize_approx") or 0
-            size_str = f"{filesize / 1024 / 1024:.1f} MB" if filesize else "?"
-            lines.append(f"• {fid} | {ext} | {quality} | {vcodec}/{acodec} | {size_str}")
+            size_str = c_format_bytes(filesize) if filesize else "?"
+            lines.append(text(f"• {fid} | {ext} | {quality} | {vcodec}/{acodec} | {size_str}"))
     lines.append("")
-    lines.append("Use /download <url> to download with best quality.")
+    lines.append(text("Use ", code("/download <url>"), " to download with best quality."))
     await _send_message(
         bot,
         user["chat_id"],
-        "\n".join(lines),
+        str(text(*lines, separator="\n")),
         reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
     )
 
@@ -633,7 +685,7 @@ async def cmd_info(message: Message) -> None:
             await _send_message(
                 bot,
                 user["chat_id"],
-                "Usage: /info <url>\nExample: /info https://youtu.be/xxx",
+                "Usage: " + code("/info <url>") + "\nExample: " + code("/info https://youtu.be/xxx"),
                 reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
             )
         return
@@ -652,7 +704,7 @@ async def cmd_lyrics(message: Message) -> None:
             await _send_message(
                 bot,
                 user["chat_id"],
-                "Usage: /lyrics <query>\nExample: /lyrics never gonna give you up",
+                "Usage: " + code("/lyrics <query>") + "\nExample: " + code("/lyrics never gonna give you up"),
                 reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
             )
         return
@@ -670,24 +722,23 @@ async def cmd_key(message: Message) -> None:
     else:
         u = _get_or_create_user(user["telegram_id"], user["username"], user["first_name"])
         keys = u.get("keys", [])
-        lines = [f"<b>Your API Keys ({len(keys)})</b>", rich_divider()]
+        lines = [bold(f"Your API Keys ({len(keys)})"), ""]
         if not keys:
-            lines.append("No keys yet. Create one with /createkey or the button below.")
+            lines.append(italic("No keys yet. Create one with /createkey or the button below."))
         else:
             for k in keys[:10]:
                 status = "✅" if k.get("active", True) else "❌"
-                lines.append(f"{status} <code>{rich_esc(str(k.get('key_prefix', k.get('key_id', '')))[:12])}...</code>")
-                lines.append(f"   Tier: {k.get('tier', 'free')} | Scope: {', '.join(k.get('scopes', []))}")
-                lines.append(f"   Requests: {k.get('usage_count', 0)} | Active: {k.get('active', True)}")
+                lines.append(text(f"{status} ", code(str(k.get('key_prefix', k.get('key_id', '')))[:12]) + "…"))
+                lines.append(text(f"   {k.get('tier', 'free')} | {', '.join(k.get('scopes', []))} | {k.get('usage_count', 0)} reqs"))
         lines.append("")
-        lines.append("Use /key:view <key_id> for details or /createkey to generate a new key.")
+        lines.append(text("Use ", code("/key:view <key_id>"), " for details or ", code("/createkey"), " to generate a new key."))
     bot = await get_bot()
     if not bot:
         return
     await _send_message(
         bot,
         user["chat_id"],
-        "\n".join(lines),
+        str(text(*lines, separator="\n")),
         reply_markup=keys_keyboard(),
     )
 
@@ -705,7 +756,7 @@ async def cmd_key_view(message: Message) -> None:
         await _send_message(
             bot,
             user["chat_id"],
-            "Usage: /key:view <key_id>\nExample: /key:view abc123def456",
+            "Usage: " + code("/key:view <key_id>") + "\nExample: " + code("/key:view abc123def456"),
             reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
         )
         return
@@ -730,10 +781,15 @@ async def cmd_createkey(message: Message) -> None:
         await _send_message(
             bot,
             user["chat_id"],
-            f"<b>API Key Created</b>\n{rich_divider()}\n<code>{rich_esc(str(key.get('key', '')))}</code>\n"
-            f"Key ID: <code>{rich_esc(str(key.get('key_id', '')))}</code>\n"
-            f"Scopes: {', '.join(key.get('scopes', []))}\n"
-            f"Save it securely — it won't be shown again.",
+            str(text(
+                bold("API Key Created"),
+                "",
+                code(str(key.get("key", ""))),
+                text("Key ID: ", code(str(key.get("key_id", "")))),
+                text("Scopes: ", text(", ".join(key.get("scopes", [])))),
+                italic("Save it securely — it won't be shown again."),
+                separator="\n",
+            )),
             reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
         )
     else:
@@ -752,15 +808,15 @@ async def cmd_buy(message: Message) -> None:
     if not bot:
         return
     tiers = list_tiers()
-    lines = ["<b>Upgrade Tier</b>", rich_divider(), "Choose your tier:", ""]
+    lines = [bold("Upgrade Tier"), "", text("Choose your tier:"), ""]
     for t in tiers:
-        lines.append(f"• {t['tier'].upper()}: {t.get('daily_limit', '∞')}/day, {t.get('monthly_limit', '∞')}/month")
+        lines.append(text(f"• {t['tier'].upper()}: ", text(f"{t.get('daily_limit', '∞')}/day, {t.get('monthly_limit', '∞')}/month")))
     lines.append("")
-    lines.append("Contact the owner to upgrade your tier.")
+    lines.append(italic("Contact the owner to upgrade your tier."))
     await _send_message(
         bot,
         user["chat_id"],
-        "\n".join(lines),
+        str(text(*lines, separator="\n")),
         reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
     )
 
@@ -774,7 +830,13 @@ async def cmd_status(message: Message) -> None:
     await _send_message(
         bot,
         user["chat_id"],
-        "<b>Bot Status</b>" + rich_divider() + "✅ Online\nSources: YouTube, SoundCloud, Spotify, Apple Music, Deezer, Bandcamp, TikTok, Instagram, Facebook, Twitter/X, Vimeo, Dailymotion, Audius, JioSaavn",
+        str(text(
+            bold("Bot Status"),
+            "",
+            text("✅ ", text("Online")),
+            text("Sources: YouTube, SoundCloud, Spotify, Apple Music, Deezer, Bandcamp, TikTok, Instagram, Facebook, Twitter/X, Vimeo, Dailymotion, Audius, JioSaavn"),
+            separator="\n",
+        )),
         reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
     )
 
@@ -783,39 +845,39 @@ async def cmd_status(message: Message) -> None:
 async def cmd_sources(message: Message) -> None:
     user = _extract_user_from_message(message)
     sources = list_all_sources()
-    lines = ["<b>Supported Platforms</b>", rich_divider()]
+    lines = [bold("Supported Platforms"), ""]
     music = [s for s in sources if s["type"] == "music"]
     anime = [s for s in sources if s["type"] == "anime"]
     manga = [s for s in sources if s["type"] == "manga"]
     media = [s for s in sources if s["type"] == "media"]
     if music:
-        lines.append("<b>🎵 Music</b>")
+        lines.append(bold("🎵 Music"))
         for s in music:
-            lines.append(f"• {s['name']}")
+            lines.append(text(f"• {s['name']}"))
     if anime:
         lines.append("")
-        lines.append("<b>📺 Anime</b>")
+        lines.append(bold("📺 Anime"))
         for s in anime:
-            lines.append(f"• {s['name']}")
+            lines.append(text(f"• {s['name']}"))
     if manga:
         lines.append("")
-        lines.append("<b>📖 Manga</b>")
+        lines.append(bold("📖 Manga"))
         for s in manga:
-            lines.append(f"• {s['name']}")
+            lines.append(text(f"• {s['name']}"))
     if media:
         lines.append("")
-        lines.append("<b>🎬 Media</b>")
+        lines.append(bold("🎬 Media"))
         for s in media:
-            lines.append(f"• {s['name']}")
+            lines.append(text(f"• {s['name']}"))
     lines.append("")
-    lines.append("Auto-detection: paste any URL from these platforms in chat and I'll offer to download it.")
+    lines.append(italic("Auto-detection: paste any URL from these platforms in chat and I'll offer to download it."))
     bot = await get_bot()
     if not bot:
         return
     await _send_message(
         bot,
         user["chat_id"],
-        "\n".join(lines),
+        str(text(*lines, separator="\n")),
         reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
     )
 
@@ -829,7 +891,7 @@ async def cmd_settings(message: Message) -> None:
     await _send_message(
         bot,
         user["chat_id"],
-        "<b>Settings</b>" + rich_divider() + "Choose an option:",
+        str(text(bold("Settings"), "", text("Choose an option:"), separator="\n")),
         reply_markup=settings_keyboard(),
     )
 
@@ -843,7 +905,7 @@ async def cmd_playlist(message: Message) -> None:
     await _send_message(
         bot,
         user["chat_id"],
-        "<b>Playlist Download</b>" + rich_divider() + "Send a playlist URL to download all tracks.",
+        str(text(bold("Playlist Download"), "", text("Send a playlist URL to download all tracks."), separator="\n")),
         reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
     )
 
@@ -855,19 +917,19 @@ async def cmd_history(message: Message) -> None:
     if not bot:
         return
     jobs = dl_list_jobs(user["telegram_id"])
-    lines = ["<b>Recent Downloads</b>", rich_divider()]
+    lines = [bold("Recent Downloads"), ""]
     if not jobs:
-        lines.append("No downloads yet.")
+        lines.append(italic("No downloads yet."))
     else:
         for j in jobs[:10]:
             status_icon = "✅" if j.get("status") == "completed" else ("❌" if j.get("status") == "failed" else "⏳")
-            lines.append(f"{status_icon} {rich_esc(str(j.get('url', ''))[:60])} — {j.get('status', 'unknown')}")
+            lines.append(text(f"{status_icon} ", text(str(j.get('url', ''))[:60]), text(f" — {j.get('status', 'unknown')}")))
     lines.append("")
-    lines.append("Use /download <url> to start a new download.")
+    lines.append(text("Use ", code("/download <url>"), " to start a new download."))
     await _send_message(
         bot,
         user["chat_id"],
-        "\n".join(lines),
+        str(text(*lines, separator="\n")),
         reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
     )
 
@@ -881,7 +943,7 @@ async def cmd_notify(message: Message) -> None:
     await _send_message(
         bot,
         user["chat_id"],
-        "<b>Notifications</b>" + rich_divider() + "Notification settings coming soon.",
+        str(text(bold("Notifications"), "", italic("Notification settings coming soon."), separator="\n")),
         reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
     )
 
@@ -896,7 +958,7 @@ async def cmd_feedback(message: Message) -> None:
     if not bot:
         return
     if feedback_text:
-        await _send_owner_message(bot, f"<b>Feedback from {user['first_name']} ({user['telegram_id']}):</b>\n{rich_esc(feedback_text)}")
+        await _send_owner_message(bot, f"<b>Feedback from {user['first_name']} ({user['telegram_id']}):</b>\n{feedback_text}")
         await _send_message(
             bot,
             user["chat_id"],
@@ -907,7 +969,7 @@ async def cmd_feedback(message: Message) -> None:
         await _send_message(
             bot,
             user["chat_id"],
-            "Usage: /feedback <your message>",
+            "Usage: " + code("/feedback <your message>"),
             reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
         )
 
@@ -921,7 +983,7 @@ async def cmd_language(message: Message) -> None:
     await _send_message(
         bot,
         user["chat_id"],
-        "<b>Language</b>" + rich_divider() + "Select your language:",
+        str(text(bold("Language"), "", text("Select your language:"), separator="\n")),
         reply_markup=_keyboard([
             [_cb_button("English", "cb:lang:en"), _cb_button("Español", "cb:lang:es")],
             [_cb_button("Français", "cb:lang:fr"), _cb_button("中文", "cb:lang:zh")],
@@ -949,7 +1011,7 @@ async def cmd_admin(message: Message) -> None:
     await _send_message(
         bot,
         user["chat_id"],
-        "<b>Admin Panel</b>" + rich_divider() + "Owner-only management:",
+        str(text(bold("Admin Panel"), "", text("Owner-only management:"), separator="\n")),
         reply_markup=admin_keyboard(),
     )
 
@@ -969,16 +1031,15 @@ async def cmd_broadcast(message: Message) -> None:
         await _send_message(
             bot,
             user["chat_id"],
-            "Usage: /broadcast <message>",
+            "Usage: " + code("/broadcast <message>"),
             reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
         )
         return
-    from auth import _load_users
     users = _load_users()
     count = 0
     for u in users:
         try:
-            await bot.send_message(chat_id=u["telegram_id"], text=f"<b>Broadcast:</b>\n{rich_esc(broadcast_text)}", parse_mode=ParseMode.HTML)
+            await bot.send_message(chat_id=u["telegram_id"], text=f"<b>Broadcast:</b>\n{broadcast_text}", parse_mode=ParseMode.HTML)
             count += 1
         except Exception:
             pass
@@ -1003,18 +1064,17 @@ async def cmd_users(message: Message) -> None:
                 reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
             )
         return
-    from auth import _load_users
     users = _load_users()
-    lines = ["<b>All Users</b>", rich_divider(), f"Total: {len(users)}", ""]
+    lines = [bold("All Users"), "", text(f"Total: {len(users)}"), ""]
     for u in users[:50]:
-        lines.append(f"• {u.get('first_name', 'User')} ({u.get('telegram_id')}) — {u.get('tier', 'free')}")
+        lines.append(text(f"• {u.get('first_name', 'User')} ({u.get('telegram_id')}) — {u.get('tier', 'free')}"))
     bot = await get_bot()
     if not bot:
         return
     await _send_message(
         bot,
         user["chat_id"],
-        "\n".join(lines),
+        str(text(*lines, separator="\n")),
         reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
     )
 
@@ -1032,33 +1092,21 @@ async def cmd_stats(message: Message) -> None:
                 reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
             )
         return
-    from auth import _load_users
     users = _load_users()
     total_downloads = sum(u.get("download_count", 0) for u in users)
     total_keys = sum(len(u.get("keys", [])) for u in users)
     total_bytes = sum(u.get("monthly_bytes", 0) for u in users)
     gb = total_bytes / (1024 ** 3)
-    lines = [
-        "<b>Bot Statistics</b>",
-        rich_divider(),
-        f"Total Users: {len(users)}",
-        f"Total Downloads: {total_downloads}",
-        f"Total API Keys: {total_keys}",
-        f"Total Data: {gb:.2f} GB",
-    ]
-    bot = await get_bot()
-    if not bot:
-        return
     await _send_message(
         bot,
         user["chat_id"],
-        "\n".join(lines),
+        rt_stats(len(users), total_downloads, total_keys, gb),
         reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
     )
 
 
 # ---------------------------------------------------------------------------
-# Feature commands: /batch, /recent, /platforms, /favorites, /quality, /convert, /top, /ping, /donate, /schedule
+# Feature commands
 # ---------------------------------------------------------------------------
 
 @router.message(Command("batch"))
@@ -1075,27 +1123,26 @@ async def cmd_batch(message: Message) -> None:
         await _send_message(
             bot,
             user["chat_id"],
-            "Usage: /batch <url1> <url2> ...\nExample: /batch https://youtu.be/xxx https://youtu.be/yyy",
+            "Usage: " + code("/batch <url1> <url2> ...") + "\nExample: " + code("/batch https://youtu.be/xxx https://youtu.be/yyy"),
             reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
         )
         return
     bot = await get_bot()
     if not bot:
         return
-    from auth import increment_user_counter
     increment_user_counter(user["telegram_id"], "download_count", len(urls))
-    lines = [f"<b>Batch Download</b>", rich_divider(), f"Queued {len(urls)} URL(s):", ""]
+    lines = [bold("Batch Download"), "", text(f"Queued {len(urls)} URL(s):"), ""]
     for u in urls[:10]:
         src = detect_source_from_url(u)
-        lines.append(f"• {rich_esc(u[:70])} ({src})")
+        lines.append(text(f"• {u[:70]} ({src})"))
     if len(urls) > 10:
-        lines.append(f"... and {len(urls) - 10} more.")
+        lines.append(text(f"... and {len(urls) - 10} more."))
     lines.append("")
-    lines.append("Downloads are processing in the background.")
+    lines.append(italic("Downloads are processing in the background."))
     await _send_message(
         bot,
         user["chat_id"],
-        "\n".join(lines),
+        str(text(*lines, separator="\n")),
         reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
     )
 
@@ -1107,19 +1154,19 @@ async def cmd_recent(message: Message) -> None:
     if not bot:
         return
     jobs = dl_list_jobs(user["telegram_id"])
-    lines = ["<b>Recent Downloads</b>", rich_divider()]
+    lines = [bold("Recent Downloads"), ""]
     if not jobs:
-        lines.append("No recent downloads.")
+        lines.append(italic("No recent downloads."))
     else:
         for j in jobs[:10]:
             status_icon = "✅" if j.get("status") == "completed" else ("❌" if j.get("status") == "failed" else "⏳")
-            lines.append(f"{status_icon} {rich_esc(str(j.get('url', ''))[:60])} — {j.get('status', 'unknown')}")
+            lines.append(text(f"{status_icon} ", text(str(j.get('url', ''))[:60]), text(f" — {j.get('status', 'unknown')}")))
     lines.append("")
-    lines.append("Use /batch to download multiple URLs at once.")
+    lines.append(text("Use ", code("/batch"), " to download multiple URLs at once."))
     await _send_message(
         bot,
         user["chat_id"],
-        "\n".join(lines),
+        str(text(*lines, separator="\n")),
         reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
     )
 
@@ -1128,39 +1175,39 @@ async def cmd_recent(message: Message) -> None:
 async def cmd_platforms(message: Message) -> None:
     user = _extract_user_from_message(message)
     sources = list_all_sources()
-    lines = ["<b>Supported Platforms</b>", rich_divider()]
+    lines = [bold("Supported Platforms"), ""]
     music = [s for s in sources if s["type"] == "music"]
     anime = [s for s in sources if s["type"] == "anime"]
     manga = [s for s in sources if s["type"] == "manga"]
     media = [s for s in sources if s["type"] == "media"]
     if music:
-        lines.append("<b>🎵 Music</b>")
+        lines.append(bold("🎵 Music"))
         for s in music:
-            lines.append(f"• {s['name']}")
+            lines.append(text(f"• {s['name']}"))
     if anime:
         lines.append("")
-        lines.append("<b>📺 Anime</b>")
+        lines.append(bold("📺 Anime"))
         for s in anime:
-            lines.append(f"• {s['name']}")
+            lines.append(text(f"• {s['name']}"))
     if manga:
         lines.append("")
-        lines.append("<b>📖 Manga</b>")
+        lines.append(bold("📖 Manga"))
         for s in manga:
-            lines.append(f"• {s['name']}")
+            lines.append(text(f"• {s['name']}"))
     if media:
         lines.append("")
-        lines.append("<b>🎬 Media</b>")
+        lines.append(bold("🎬 Media"))
         for s in media:
-            lines.append(f"• {s['name']}")
+            lines.append(text(f"• {s['name']}"))
     lines.append("")
-    lines.append("Auto-detection: paste any URL from these platforms in chat and I'll offer to download it.")
+    lines.append(italic("Auto-detection: paste any URL from these platforms in chat and I'll offer to download it."))
     bot = await get_bot()
     if not bot:
         return
     await _send_message(
         bot,
         user["chat_id"],
-        "\n".join(lines),
+        str(text(*lines, separator="\n")),
         reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
     )
 
@@ -1169,15 +1216,15 @@ async def cmd_platforms(message: Message) -> None:
 async def cmd_favorites(message: Message) -> None:
     user = _extract_user_from_message(message)
     favs = auth_list_favorites(user["telegram_id"])
-    lines = [f"<b>Your Favorites ({len(favs)})</b>", rich_divider()]
+    lines = [bold(f"Your Favorites ({len(favs)})"), ""]
     if not favs:
-        lines.append("No favorites yet. Save URLs from search or paste them here.")
+        lines.append(italic("No favorites yet. Save URLs from search or paste them here."))
     else:
         for f in favs[:20]:
-            lines.append(f"• {rich_esc(str(f.get('title', 'Unknown'))[:60])}")
-            lines.append(f"  <code>{rich_esc(str(f.get('url', ''))[:80])}</code>")
+            lines.append(text(f"• {str(f.get('title', 'Unknown'))[:60]}"))
+            lines.append(text(f"  {code(str(f.get('url', ''))[:80])}"))
     lines.append("")
-    lines.append("Tap a favorite to re-download.")
+    lines.append(text("Tap a favorite to re-download."))
     bot = await get_bot()
     if not bot:
         return
@@ -1188,7 +1235,7 @@ async def cmd_favorites(message: Message) -> None:
     await _send_message(
         bot,
         user["chat_id"],
-        "\n".join(lines),
+        str(text(*lines, separator="\n")),
         reply_markup=_keyboard(buttons),
     )
 
@@ -1198,18 +1245,13 @@ async def cmd_quality(message: Message) -> None:
     user = _extract_user_from_message(message)
     u = _get_or_create_user(user["telegram_id"], user["username"], user["first_name"])
     current = u.get("download_quality", "best")
-    quality_map = {
-        "best": "🟢 Best Quality",
-        "high": "🟡 High Quality",
-        "medium": "🟠 Medium Quality",
-        "low": "🔴 Low Quality (audio only)",
-    }
+    quality_map = {"best": "🟢 Best Quality", "high": "🟡 High Quality", "medium": "🟠 Medium Quality", "low": "🔴 Low Quality (audio only)"}
     lines = [
-        f"<b>Download Quality</b>",
-        rich_divider(),
-        f"Current: {quality_map.get(current, current)}",
+        bold("Download Quality"),
         "",
-        "Choose your preferred quality:",
+        text("Current: ", text(quality_map.get(current, current))),
+        "",
+        text("Choose your preferred quality:"),
     ]
     bot = await get_bot()
     if not bot:
@@ -1217,12 +1259,8 @@ async def cmd_quality(message: Message) -> None:
     await _send_message(
         bot,
         user["chat_id"],
-        "\n".join(lines),
-        reply_markup=_keyboard([
-            [_cb_button("🟢 Best", "cb:quality:best"), _cb_button("🟡 High", "cb:quality:high")],
-            [_cb_button("🟠 Medium", "cb:quality:medium"), _cb_button("🔴 Low", "cb:quality:low")],
-            [_cb_button("⬅️ Menu", "cb:menu")],
-        ]),
+        str(text(*lines, separator="\n")),
+        reply_markup=quality_keyboard(current),
     )
 
 
@@ -1238,7 +1276,14 @@ async def cmd_convert(message: Message) -> None:
         await _send_message(
             bot,
             user["chat_id"],
-            "<b>Convert Audio</b>" + rich_divider() + "Usage: /convert <url> <format>\nExample: /convert https://youtu.be/xxx mp3\nSupported: mp3, m4a, opus, flac, wav",
+            str(text(
+                bold("Convert Audio"),
+                "",
+                text("Usage: ", code("/convert <url> <format>")),
+                text("Example: ", code("/convert https://youtu.be/xxx mp3")),
+                text("Supported: ", code("mp3, m4a, opus, flac, wav, aac, ogg")),
+                separator="\n",
+            )),
             reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
         )
         return
@@ -1271,7 +1316,12 @@ async def cmd_top(message: Message) -> None:
     await _send_message(
         bot,
         user["chat_id"],
-        f"<b>🔥 Trending: {rich_esc(query)}</b>" + rich_divider() + "Use /search <query> to find popular tracks, then /download <url> to download.",
+        str(text(
+            bold(f"🔥 Trending: {query}"),
+            "",
+            italic("Use /search <query> to find popular tracks, then /download <url> to download."),
+            separator="\n",
+        )),
         reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
     )
 
@@ -1301,7 +1351,15 @@ async def cmd_donate(message: Message) -> None:
     await _send_message(
         bot,
         user["chat_id"],
-        "<b>❤️ Support Videl-Api</b>" + rich_divider() + "Help keep the service running:\n• Upgrade your tier: /buy\n• Share with friends\n• Report bugs and suggest features",
+        str(text(
+            bold("❤️ Support Videl-Api"),
+            "",
+            text("Help keep the service running:"),
+            text("• ", text("Upgrade your tier: ", code("/buy"))),
+            text("• ", text("Share with friends")),
+            text("• ", text("Report bugs and suggest features")),
+            separator="\n",
+        )),
         reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
     )
 
@@ -1318,7 +1376,14 @@ async def cmd_schedule(message: Message) -> None:
         await _send_message(
             bot,
             user["chat_id"],
-            "<b>Schedule Download</b>" + rich_divider() + "Usage: /schedule <url> <cron>\nExample: /schedule https://youtu.be/xxx \"0 2 * * *\"\nRuns daily at 2 AM UTC.",
+            str(text(
+                bold("Schedule Download"),
+                "",
+                text("Usage: ", code("/schedule <url> <cron>")),
+                text("Example: ", code('/schedule https://youtu.be/xxx "0 2 * * *"')),
+                text("Runs daily at 2 AM UTC."),
+                separator="\n",
+            )),
             reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
         )
         return
@@ -1334,7 +1399,7 @@ async def cmd_schedule(message: Message) -> None:
         await _send_message(
             bot,
             user["chat_id"],
-            f"Failed to schedule download: {rich_esc(str(exc))}",
+            f"Failed to schedule download: {exc}",
             reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
         )
         return
@@ -1344,7 +1409,14 @@ async def cmd_schedule(message: Message) -> None:
     await _send_message(
         bot,
         user["chat_id"],
-        f"<b>Scheduled!</b>" + rich_divider() + f"URL: {rich_esc(url[:60])}\nCron: {cron}\nThe download will run automatically.",
+        str(text(
+            bold("Scheduled!"),
+            "",
+            text("URL: ", code(url[:60])),
+            text("Cron: ", code(cron)),
+            italic("The download will run automatically."),
+            separator="\n",
+        )),
         reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
     )
 
@@ -1354,11 +1426,11 @@ async def cmd_autodetect(message: Message) -> None:
     """Auto-detect media URLs in plain text messages."""
     text = message.text or ""
     if text.startswith("/"):
-        return  # Let command handlers handle these
+        return
 
     urls = detect_urls(text)
     if not urls:
-        return  # No URLs found, ignore
+        return
 
     user = _extract_user_from_message(message)
     source_name = detect_source_from_url(urls[0])
@@ -1369,22 +1441,22 @@ async def cmd_autodetect(message: Message) -> None:
         return
 
     lines = [
-        f"<b>🔗 URL Detected</b>",
-        rich_divider(),
-        f"Found {len(urls)} link(s) from {source_name}:",
+        bold("🔗 URL Detected"),
+        "",
+        text(f"Found {len(urls)} link(s) from {source_name}:"),
         "",
     ]
     for u in urls[:5]:
-        lines.append(f"• {rich_esc(u[:80])}")
+        lines.append(text(f"• {u[:80]}"))
     if len(urls) > 5:
-        lines.append(f"... and {len(urls) - 5} more.")
+        lines.append(text(f"... and {len(urls) - 5} more."))
     lines.append("")
     if is_playlist:
         lines.append("📋 This looks like a playlist!")
     else:
         lines.append("📥 Download this link?")
     lines.append("")
-    lines.append("Use /download <URL> to download, or /batch to download all at once.")
+    lines.append(text("Use ", code("/download <URL>"), " to download, or ", code("/batch"), " to download all at once."))
 
     buttons = []
     for u in urls[:3]:
@@ -1394,7 +1466,7 @@ async def cmd_autodetect(message: Message) -> None:
     await _send_message(
         bot,
         message.chat.id,
-        "\n".join(lines),
+        str(text(*lines, separator="\n")),
         reply_markup=_keyboard(buttons),
     )
 
@@ -1415,7 +1487,7 @@ async def _do_key_detail(user: dict, key_id: str, chat_id: int | str, bot: Bot) 
         await _send_message(
             bot,
             chat_id,
-            f"❌ Key not found: {rich_esc(key_id)}",
+            f"❌ Key not found: {key_id}",
             reply_markup=_keyboard([[_cb_button("⬅️ Back", "cb:key:list")]]),
         )
         return
@@ -1425,36 +1497,16 @@ async def _do_key_detail(user: dict, key_id: str, chat_id: int | str, bot: Bot) 
     active = key.get("active", True)
     status_icon = "✅" if active else "❌"
 
-    lines = [
-        f"<b>API Key Details</b>",
-        rich_divider(),
-        f"{status_icon} Status: {'Active' if active else 'Inactive'}",
-        f"Key ID: <code>{rich_esc(str(key.get('key_id', '')))}</code>",
-        f"Prefix: <code>{rich_esc(str(key.get('key_prefix', '')))}</code>",
-        f"Scopes: {', '.join(scopes)}",
-        f"Tier: {key.get('tier', 'free')}",
-        f"Rate Limit: {key.get('rate_limit', 'default')}",
-        f"Total Requests: {usage.get('total_requests', 0)}",
-        f"Last Used: {usage.get('last_used', 'Never')}",
-        f"Created: {key.get('created_at', 'Unknown')[:16]}",
-        f"Expires: {key.get('expires_at', 'Never')[:16] if key.get('expires_at') else 'Never'}",
-        f"Label: {key.get('label', 'None')}",
-        "",
-        f"Full Key: <code>{rich_esc(str(key.get('key', '')))}</code>",
-    ]
-
-    buttons = [
-        [_cb_button("🔄 Rotate", f"cb:key:rotate:{key_id}"), _cb_button("🗑️ Revoke", f"cb:key:revoke:{key_id}")],
-        [_cb_button("🔒 {'Disable' if active else 'Enable'}", f"cb:key:toggle:{key_id}"), _cb_button("✏️ Edit Label", f"cb:key:editlabel:{key_id}")],
-        [_cb_button("📊 Usage Stats", f"cb:key:stats:{key_id}"), _cb_button("🔗 Share", f"cb:key:share:{key_id}")],
-        [_cb_button("⬅️ Back", "cb:key:list")],
-    ]
-
     await _send_message(
         bot,
         chat_id,
-        "\n".join(lines),
-        reply_markup=_keyboard(buttons),
+        rt_key_detail(key, usage),
+        reply_markup=_keyboard([
+            [_cb_button("🔄 Rotate", f"cb:key:rotate:{key_id}"), _cb_button("🗑️ Revoke", f"cb:key:revoke:{key_id}")],
+            [_cb_button(f"🔒 {'Disable' if active else 'Enable'}", f"cb:key:toggle:{key_id}"), _cb_button("✏️ Edit Label", f"cb:key:editlabel:{key_id}")],
+            [_cb_button("📊 Usage Stats", f"cb:key:stats:{key_id}"), _cb_button("🔗 Share", f"cb:key:share:{key_id}")],
+            [_cb_button("⬅️ Back", "cb:key:list")],
+        ]),
     )
 
 
@@ -1468,18 +1520,10 @@ async def _do_search(user: dict, query: str, message_id: Optional[int], chat_id:
     except Exception as exc:
         logger.error("search failed: %s", exc)
         results = []
-    lines = [f"<b>Search Results</b>", rich_divider(), f"Query: {rich_esc(query)}", ""]
-    if not results:
-        lines.append("No results found.")
-    else:
-        for r in results[:10]:
-            lines.append(f"• {rich_esc(str(r.get('title', 'Unknown'))[:70])}")
-    lines.append("")
-    lines.append("Use /download <url> to download a result.")
     await _send_message(
         bot,
         chat_id,
-        "\n".join(lines),
+        rt_search_results(query, results),
         reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
     )
 
@@ -1488,14 +1532,13 @@ async def _do_download(user: dict, url: str, chat_id: int | str, bot: Bot, conve
     try:
         job = DownloadJob(url=url, user_id=user["telegram_id"], convert_format=convert_format)
         dl_enqueue_download(job)
-        from auth import increment_user_counter
         increment_user_counter(user["telegram_id"], "download_count", 1)
     except Exception as exc:
         logger.error("enqueue_download failed: %s", exc)
         await _send_message(
             bot,
             chat_id,
-            f"Failed to start download: {rich_esc(str(exc))}",
+            f"Failed to start download: {exc}",
             reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
         )
         return
@@ -1503,7 +1546,7 @@ async def _do_download(user: dict, url: str, chat_id: int | str, bot: Bot, conve
     await _send_message(
         bot,
         chat_id,
-        f"<b>Download Started</b>" + rich_divider() + f"URL: {rich_esc(url[:80])}\nStatus: Queued{fmt_note}",
+        rt_download_started(url, convert_format),
         reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
     )
 
@@ -1514,18 +1557,18 @@ async def _do_info(user: dict, query: str, chat_id: int | str, bot: Bot) -> None
     except Exception as exc:
         logger.error("extract_info failed: %s", exc)
         info = {}
-    lines = [f"<b>Track Info</b>", rich_divider(), f"URL: {rich_esc(query[:80])}", ""]
+    lines = [bold("Track Info"), "", text("URL: ", code(query[:80])), ""]
     if not info:
-        lines.append("No info available.")
+        lines.append(italic("No info available."))
     else:
         for k, v in list(info.items())[:10]:
-            lines.append(f"• {rich_esc(str(k))}: {rich_esc(str(v)[:80])}")
+            lines.append(text(f"• {k}: ", text(str(v)[:80])))
     lines.append("")
-    lines.append("Use /download <url> to download this track.")
+    lines.append(text("Use ", code("/download <url>"), " to download this track."))
     await _send_message(
         bot,
         chat_id,
-        "\n".join(lines),
+        str(text(*lines, separator="\n")),
         reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
     )
 
@@ -1536,13 +1579,13 @@ async def _do_lyrics(user: dict, query: str, chat_id: int | str, bot: Bot) -> No
     except Exception as exc:
         logger.error("extract_lyrics failed: %s", exc)
         lyrics = ""
-    lines = [f"<b>Lyrics</b>", rich_divider(), f"Query: {rich_esc(query[:80])}", ""]
+    lines = [bold("Lyrics"), "", text("Query: ", code(query[:80])), ""]
     lines.append(lyrics or "No lyrics found.")
     lines.append("")
     await _send_message(
         bot,
         chat_id,
-        "\n".join(lines),
+        str(text(*lines, separator="\n")),
         reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
     )
 
@@ -1556,6 +1599,7 @@ async def cb_menu(callback: CallbackQuery) -> None:
     user = _extract_user_from_callback(callback)
     is_admin = _is_admin(user["telegram_id"])
     is_owner = _is_owner(user["telegram_id"])
+    role = "Owner" if is_owner else ("Admin" if is_admin else "Free")
     bot = await get_bot()
     if not bot:
         return
@@ -1566,7 +1610,7 @@ async def cb_menu(callback: CallbackQuery) -> None:
             bot,
             msg.chat.id,
             msg.message_id,
-            build_welcome_message(user["first_name"], is_admin, is_owner),
+            rt_welcome(user["first_name"], role),
             reply_markup=main_menu_keyboard(is_admin),
         )
 
@@ -1575,7 +1619,6 @@ async def cb_menu(callback: CallbackQuery) -> None:
 async def cb_help(callback: CallbackQuery) -> None:
     user = _extract_user_from_callback(callback)
     is_admin = _is_admin(user["telegram_id"])
-    is_owner = _is_owner(user["telegram_id"])
     bot = await get_bot()
     if not bot:
         return
@@ -1586,7 +1629,7 @@ async def cb_help(callback: CallbackQuery) -> None:
             bot,
             msg.chat.id,
             msg.message_id,
-            build_help_message(is_admin, is_owner),
+            rt_help(is_admin),
             reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
         )
 
@@ -1605,7 +1648,7 @@ async def cb_tier(callback: CallbackQuery) -> None:
             bot,
             msg.chat.id,
             msg.message_id,
-            build_tier_message(u.get("tier", "free"), _is_admin(user["telegram_id"])),
+            rt_tier(u.get("tier", "free")),
             reply_markup=tier_keyboard(),
         )
 
@@ -1615,14 +1658,14 @@ async def cb_keys(callback: CallbackQuery) -> None:
     user = _extract_user_from_callback(callback)
     u = _get_or_create_user(user["telegram_id"], user["username"], user["first_name"])
     keys = u.get("keys", [])
-    lines = [f"<b>Your API Keys ({len(keys)})</b>", rich_divider()]
+    lines = [bold(f"Your API Keys ({len(keys)})"), ""]
     if not keys:
-        lines.append("No keys yet.")
+        lines.append(italic("No keys yet."))
     else:
         for k in keys[:10]:
             status = "✅" if k.get("active", True) else "❌"
-            lines.append(f"{status} <code>{rich_esc(str(k.get('key_prefix', k.get('key_id', '')))[:12])}...</code>")
-            lines.append(f"   {k.get('tier', 'free')} | {', '.join(k.get('scopes', []))} | {k.get('usage_count', 0)} reqs")
+            lines.append(text(f"{status} ", code(str(k.get('key_prefix', k.get('key_id', '')))[:12]) + "…"))
+            lines.append(text("   " + str(k.get('tier', 'free')) + " | " + ", ".join(k.get('scopes', [])) + " | " + str(k.get('usage_count', 0)) + " reqs"))
     bot = await get_bot()
     if not bot:
         return
@@ -1633,7 +1676,7 @@ async def cb_keys(callback: CallbackQuery) -> None:
             bot,
             msg.chat.id,
             msg.message_id,
-            "\n".join(lines),
+            str(text(*lines, separator="\n")),
             reply_markup=keys_keyboard(),
         )
 
@@ -1665,7 +1708,15 @@ async def cb_key_create(callback: CallbackQuery) -> None:
                 bot,
                 msg.chat.id,
                 msg.message_id,
-                f"<b>API Key Created</b>" + rich_divider() + f"<code>{rich_esc(str(key.get('key', '')))}</code>" + "\n\nSave it securely — it won't be shown again.",
+                str(text(
+                    bold("API Key Created"),
+                    "",
+                    code(str(key.get("key", ""))),
+                    text("Key ID: ", code(str(key.get("key_id", "")))),
+                    text("Scopes: ", text(", ".join(key.get("scopes", [])))),
+                    italic("Save it securely — it won't be shown again."),
+                    separator="\n",
+                )),
                 reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
             )
         else:
@@ -1709,7 +1760,13 @@ async def cb_key_rotate_detail(callback: CallbackQuery) -> None:
                 bot,
                 msg.chat.id,
                 msg.message_id,
-                f"<b>API Key Rotated</b>" + rich_divider() + f"<code>{rich_esc(str(new_key.get('key', '')))}</code>" + "\n\nOld key revoked. Save new key securely.",
+                str(text(
+                    bold("API Key Rotated"),
+                    "",
+                    code(str(new_key.get("key", ""))),
+                    italic("Old key revoked. Save new key securely."),
+                    separator="\n",
+                )),
                 reply_markup=_keyboard([[_cb_button("⬅️ Back", "cb:key:list")]]),
             )
     else:
@@ -1765,7 +1822,6 @@ async def cb_key_toggle_detail(callback: CallbackQuery) -> None:
     bot = await get_bot()
     if not bot:
         return
-    # Get current active state
     keys = auth_list_keys(user["telegram_id"])
     key = next((k for k in keys if k.get("key_id") == key_id), None)
     if not key:
@@ -1794,7 +1850,6 @@ async def cb_key_toggle(callback: CallbackQuery) -> None:
         await _answer_callback_query(bot, callback.id, "No keys to toggle", show_alert=True)
         return
     key_id = keys[0].get("key_id")
-    # Create a fake callback data for the detail handler
     callback.data = f"cb:key:toggle:{key_id}"
     await cb_key_toggle_detail(callback)
 
@@ -1824,7 +1879,15 @@ async def cb_key_stats(callback: CallbackQuery) -> None:
             bot,
             msg.chat.id,
             msg.message_id,
-            f"<b>Key Usage Stats</b>" + rich_divider() + f"Key ID: <code>{rich_esc(key_id)}</code>\nTotal Requests: {usage.get('total_requests', 0)}\nLast Used: {usage.get('last_used', 'Never')}\nCreated: {usage.get('created_at', 'Unknown')[:16]}",
+            str(text(
+                bold("Key Usage Stats"),
+                "",
+                text("Key ID: ", code(key_id)),
+                text("Total Requests: ", text(str(usage.get("total_requests", 0)))),
+                text("Last Used: ", text(usage.get("last_used", "Never"))),
+                text("Created: ", text(str(usage.get("created_at", ""))[:16])),
+                separator="\n",
+            )),
             reply_markup=_keyboard([[_cb_button("⬅️ Back", f"cb:key:view:{key_id}")]]),
         )
 
@@ -1849,7 +1912,14 @@ async def cb_key_share(callback: CallbackQuery) -> None:
                 bot,
                 msg.chat.id,
                 msg.message_id,
-                f"<b>Key Share Link</b>" + rich_divider() + f"URL: {rich_esc(share.get('share_url', ''))}\nExpires: {share.get('expires_at', 'Unknown')[:16]}\nMax Uses: {share.get('max_uses', 'Unlimited')}",
+                str(text(
+                    bold("Key Share Link"),
+                    "",
+                    text("URL: ", code(share.get("share_url", ""))),
+                    text("Expires: ", text(str(share.get("expires_at", ""))[:16])),
+                    text("Max Uses: ", text(str(share.get("max_uses", "Unlimited")))),
+                    separator="\n",
+                )),
                 reply_markup=_keyboard([[_cb_button("⬅️ Back", f"cb:key:view:{key_id}")]]),
             )
     else:
@@ -1917,7 +1987,7 @@ async def cb_buy(callback: CallbackQuery) -> None:
             bot,
             msg.chat.id,
             msg.message_id,
-            "<b>Upgrade Tier</b>" + rich_divider() + "Contact the owner to upgrade your tier.",
+            str(text(bold("Upgrade Tier"), "", text("Contact the owner to upgrade your tier."), separator="\n")),
             reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
         )
 
@@ -1935,7 +2005,7 @@ async def cb_search(callback: CallbackQuery) -> None:
             bot,
             msg.chat.id,
             msg.message_id,
-            "<b>Search</b>" + rich_divider() + "Use /search <query> to search media across sources.",
+            str(text(bold("Search"), "", text("Use ", code("/search <query>"), " to search media across sources."), separator="\n")),
             reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
         )
 
@@ -1953,7 +2023,7 @@ async def cb_download(callback: CallbackQuery) -> None:
             bot,
             msg.chat.id,
             msg.message_id,
-            "<b>Download</b>" + rich_divider() + "Use /download <url> to download media.",
+            str(text(bold("Download"), "", text("Use ", code("/download <url>"), " to download media."), separator="\n")),
             reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
         )
 
@@ -1971,7 +2041,7 @@ async def cb_info(callback: CallbackQuery) -> None:
             bot,
             msg.chat.id,
             msg.message_id,
-            "<b>Info</b>" + rich_divider() + "Use /info <url> to get track/album info.",
+            str(text(bold("Info"), "", text("Use ", code("/info <url>"), " to get track/album info."), separator="\n")),
             reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
         )
 
@@ -1989,7 +2059,7 @@ async def cb_lyrics(callback: CallbackQuery) -> None:
             bot,
             msg.chat.id,
             msg.message_id,
-            "<b>Lyrics</b>" + rich_divider() + "Use /lyrics <query> to search lyrics.",
+            str(text(bold("Lyrics"), "", text("Use ", code("/lyrics <query>"), " to search lyrics."), separator="\n")),
             reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
         )
 
@@ -2007,7 +2077,7 @@ async def cb_formats(callback: CallbackQuery) -> None:
             bot,
             msg.chat.id,
             msg.message_id,
-            "<b>Formats</b>" + rich_divider() + "Use /formats <url> to list available download formats.",
+            str(text(bold("Formats"), "", text("Use ", code("/formats <url>"), " to list available download formats."), separator="\n")),
             reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
         )
 
@@ -2025,7 +2095,13 @@ async def cb_status(callback: CallbackQuery) -> None:
             bot,
             msg.chat.id,
             msg.message_id,
-            "<b>Bot Status</b>" + rich_divider() + "✅ Online\nSources: YouTube, SoundCloud, Spotify, Apple Music, Deezer, Bandcamp, TikTok, Instagram, Facebook, Twitter/X, Vimeo, Dailymotion, Audius, JioSaavn",
+            str(text(
+                bold("Bot Status"),
+                "",
+                text("✅ ", text("Online")),
+                text("Sources: YouTube, SoundCloud, Spotify, Apple Music, Deezer, Bandcamp, TikTok, Instagram, Facebook, Twitter/X, Vimeo, Dailymotion, Audius, JioSaavn"),
+                separator="\n",
+            )),
             reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
         )
 
@@ -2034,9 +2110,9 @@ async def cb_status(callback: CallbackQuery) -> None:
 async def cb_sources(callback: CallbackQuery) -> None:
     user = _extract_user_from_callback(callback)
     sources = list_all_sources()
-    lines = ["<b>Supported Platforms</b>", rich_divider()]
+    lines = [bold("Supported Platforms"), ""]
     for s in sources:
-        lines.append(f"• {s['name']}")
+        lines.append(text(f"• {s['name']}"))
     bot = await get_bot()
     if not bot:
         return
@@ -2047,7 +2123,7 @@ async def cb_sources(callback: CallbackQuery) -> None:
             bot,
             msg.chat.id,
             msg.message_id,
-            "\n".join(lines),
+            str(text(*lines, separator="\n")),
             reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
         )
 
@@ -2065,7 +2141,7 @@ async def cb_settings(callback: CallbackQuery) -> None:
             bot,
             msg.chat.id,
             msg.message_id,
-            "<b>Settings</b>" + rich_divider() + "Choose an option:",
+            str(text(bold("Settings"), "", text("Choose an option:"), separator="\n")),
             reply_markup=settings_keyboard(),
         )
 
@@ -2092,7 +2168,7 @@ async def cb_settings_lang(callback: CallbackQuery) -> None:
             bot,
             msg.chat.id,
             msg.message_id,
-            "<b>Language</b>" + rich_divider() + "Select your language:",
+            str(text(bold("Language"), "", text("Select your language:"), separator="\n")),
             reply_markup=_keyboard([
                 [_cb_button("English", "cb:lang:en"), _cb_button("Español", "cb:lang:es")],
                 [_cb_button("Français", "cb:lang:fr"), _cb_button("中文", "cb:lang:zh")],
@@ -2114,7 +2190,7 @@ async def cb_playlist(callback: CallbackQuery) -> None:
             bot,
             msg.chat.id,
             msg.message_id,
-            "<b>Playlist Download</b>" + rich_divider() + "Send a playlist URL to download all tracks.",
+            str(text(bold("Playlist Download"), "", text("Send a playlist URL to download all tracks."), separator="\n")),
             reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
         )
 
@@ -2127,20 +2203,20 @@ async def cb_history(callback: CallbackQuery) -> None:
         return
     await _answer_callback_query(bot, callback.id)
     jobs = dl_list_jobs(user["telegram_id"])
-    lines = ["<b>Recent Downloads</b>", rich_divider()]
+    lines = [bold("Recent Downloads"), ""]
     if not jobs:
-        lines.append("No downloads yet.")
+        lines.append(italic("No downloads yet."))
     else:
         for j in jobs[:10]:
             status_icon = "✅" if j.get("status") == "completed" else ("❌" if j.get("status") == "failed" else "⏳")
-            lines.append(f"{status_icon} {rich_esc(str(j.get('url', ''))[:60])} — {j.get('status', 'unknown')}")
+            lines.append(text(f"{status_icon} ", text(str(j.get('url', ''))[:60]), text(f" — {j.get('status', 'unknown')}")))
     msg = callback.message
     if msg:
         await _edit_message(
             bot,
             msg.chat.id,
             msg.message_id,
-            "\n".join(lines),
+            str(text(*lines, separator="\n")),
             reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
         )
 
@@ -2149,14 +2225,14 @@ async def cb_history(callback: CallbackQuery) -> None:
 async def cb_favorites(callback: CallbackQuery) -> None:
     user = _extract_user_from_callback(callback)
     favs = auth_list_favorites(user["telegram_id"])
-    lines = [f"<b>Your Favorites ({len(favs)})</b>", rich_divider()]
+    lines = [bold(f"Your Favorites ({len(favs)})"), ""]
     if not favs:
-        lines.append("No favorites yet.")
+        lines.append(italic("No favorites yet."))
     else:
         for f in favs[:20]:
-            lines.append(f"• {rich_esc(str(f.get('title', 'Unknown'))[:60])}")
+            lines.append(text(f"• {str(f.get('title', 'Unknown'))[:60]}"))
     lines.append("")
-    lines.append("Use /favorites to see full details.")
+    lines.append(text("Use /favorites to see full details."))
     bot = await get_bot()
     if not bot:
         return
@@ -2167,7 +2243,7 @@ async def cb_favorites(callback: CallbackQuery) -> None:
             bot,
             msg.chat.id,
             msg.message_id,
-            "\n".join(lines),
+            str(text(*lines, separator="\n")),
             reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
         )
 
@@ -2177,12 +2253,7 @@ async def cb_quality(callback: CallbackQuery) -> None:
     user = _extract_user_from_callback(callback)
     u = _get_or_create_user(user["telegram_id"], user["username"], user["first_name"])
     current = u.get("download_quality", "best")
-    quality_map = {
-        "best": "🟢 Best Quality",
-        "high": "🟡 High Quality",
-        "medium": "🟠 Medium Quality",
-        "low": "🔴 Low Quality (audio only)",
-    }
+    quality_map = {"best": "🟢 Best Quality", "high": "🟡 High Quality", "medium": "🟠 Medium Quality", "low": "🔴 Low Quality (audio only)"}
     bot = await get_bot()
     if not bot:
         return
@@ -2193,12 +2264,13 @@ async def cb_quality(callback: CallbackQuery) -> None:
             bot,
             msg.chat.id,
             msg.message_id,
-            f"<b>Download Quality</b>" + rich_divider() + f"Current: {quality_map.get(current, current)}",
-            reply_markup=_keyboard([
-                [_cb_button("🟢 Best", "cb:quality:best"), _cb_button("🟡 High", "cb:quality:high")],
-                [_cb_button("🟠 Medium", "cb:quality:medium"), _cb_button("🔴 Low", "cb:quality:low")],
-                [_cb_button("⬅️ Menu", "cb:menu")],
-            ]),
+            str(text(
+                bold("Download Quality"),
+                "",
+                text("Current: ", text(quality_map.get(current, current))),
+                separator="\n",
+            )),
+            reply_markup=quality_keyboard(current),
         )
 
 
@@ -2217,12 +2289,7 @@ async def cb_quality_select(callback: CallbackQuery) -> None:
     u["download_quality"] = quality
     from auth import update_user
     update_user(u.get("id", ""), download_quality=quality)
-    quality_map = {
-        "best": "🟢 Best Quality",
-        "high": "🟡 High Quality",
-        "medium": "🟠 Medium Quality",
-        "low": "🔴 Low Quality (audio only)",
-    }
+    quality_map = {"best": "🟢 Best Quality", "high": "🟡 High Quality", "medium": "🟠 Medium Quality", "low": "🔴 Low Quality (audio only)"}
     bot = await get_bot()
     if not bot:
         return
@@ -2233,7 +2300,13 @@ async def cb_quality_select(callback: CallbackQuery) -> None:
             bot,
             msg.chat.id,
             msg.message_id,
-            f"<b>Download Quality</b>" + rich_divider() + f"Current: {quality_map[quality]}\n\nQuality saved for future downloads.",
+            str(text(
+                bold("Download Quality"),
+                "",
+                text("Current: ", text(quality_map[quality])),
+                italic("Quality saved for future downloads."),
+                separator="\n",
+            )),
             reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
         )
 
@@ -2251,7 +2324,13 @@ async def cb_schedule(callback: CallbackQuery) -> None:
             bot,
             msg.chat.id,
             msg.message_id,
-            "<b>Schedule Download</b>" + rich_divider() + "Usage: /schedule <url> <cron>\nExample: /schedule https://youtu.be/xxx \"0 2 * * *\"",
+            str(text(
+                bold("Schedule Download"),
+                "",
+                text("Usage: ", code("/schedule <url> <cron>")),
+                text("Example: ", code('/schedule https://youtu.be/xxx "0 2 * * *"')),
+                separator="\n",
+            )),
             reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
         )
 
@@ -2275,7 +2354,7 @@ async def cb_admin(callback: CallbackQuery) -> None:
             bot,
             msg.chat.id,
             msg.message_id,
-            "<b>Admin Panel</b>" + rich_divider() + "Owner-only management:",
+            str(text(bold("Admin Panel"), "", text("Owner-only management:"), separator="\n")),
             reply_markup=admin_keyboard(),
         )
 
@@ -2289,11 +2368,10 @@ async def cb_admin_users(callback: CallbackQuery) -> None:
             return
         await _answer_callback_query(bot, callback.id, "⛔ Owner-only", show_alert=True)
         return
-    from auth import _load_users
     users = _load_users()
-    lines = ["<b>All Users</b>", rich_divider(), f"Total: {len(users)}", ""]
+    lines = [bold("All Users"), "", text(f"Total: {len(users)}"), ""]
     for u in users[:50]:
-        lines.append(f"• {u.get('first_name', 'User')} ({u.get('telegram_id')}) — {u.get('tier', 'free')}")
+        lines.append(text(f"• {u.get('first_name', 'User')} ({u.get('telegram_id')}) — {u.get('tier', 'free')}"))
     bot = await get_bot()
     if not bot:
         return
@@ -2304,7 +2382,7 @@ async def cb_admin_users(callback: CallbackQuery) -> None:
             bot,
             msg.chat.id,
             msg.message_id,
-            "\n".join(lines),
+            str(text(*lines, separator="\n")),
             reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
         )
 
@@ -2323,20 +2401,11 @@ async def cb_admin_stats(callback: CallbackQuery) -> None:
             return
         await _answer_callback_query(bot, callback.id, "⛔ Owner-only", show_alert=True)
         return
-    from auth import _load_users
     users = _load_users()
     total_downloads = sum(u.get("download_count", 0) for u in users)
     total_keys = sum(len(u.get("keys", [])) for u in users)
     total_bytes = sum(u.get("monthly_bytes", 0) for u in users)
     gb = total_bytes / (1024 ** 3)
-    lines = [
-        "<b>Bot Statistics</b>",
-        rich_divider(),
-        f"Total Users: {len(users)}",
-        f"Total Downloads: {total_downloads}",
-        f"Total API Keys: {total_keys}",
-        f"Total Data: {gb:.2f} GB",
-    ]
     bot = await get_bot()
     if not bot:
         return
@@ -2347,7 +2416,7 @@ async def cb_admin_stats(callback: CallbackQuery) -> None:
             bot,
             msg.chat.id,
             msg.message_id,
-            "\n".join(lines),
+            rt_stats(len(users), total_downloads, total_keys, gb),
             reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
         )
 
@@ -2433,7 +2502,11 @@ async def cb_tier_select(callback: CallbackQuery) -> None:
             bot,
             msg.chat.id,
             msg.message_id,
-            f"<b>Tier: {tier}</b>" + rich_divider() + "Tier updated.",
+            str(text(
+                bold(f"Tier: {tier}"),
+                italic("Tier updated."),
+                separator="\n",
+            )),
             reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
         )
 
@@ -2452,7 +2525,11 @@ async def cb_lang_select(callback: CallbackQuery) -> None:
             bot,
             msg.chat.id,
             msg.message_id,
-            f"<b>Language: {lang}</b>" + rich_divider() + "Language updated.",
+            str(text(
+                bold(f"Language: {lang}"),
+                italic("Language updated."),
+                separator="\n",
+            )),
             reply_markup=_keyboard([[_cb_button("⬅️ Menu", "cb:menu")]]),
         )
 
@@ -2483,7 +2560,7 @@ async def handle_inline_query(inline_query: InlineQuery) -> None:
                 id=str(uuid.uuid4()),
                 title=str(r.get("title", "Unknown"))[:100],
                 input_message_content=InputTextMessageContent(
-                    message_text=f"/download {rich_esc(str(r.get('url', '')))}"
+                    message_text=f"/download {str(r.get('url', ''))}"
                 ),
             )
         )
@@ -2526,7 +2603,7 @@ async def successful_payment_handler(message: Message) -> None:
 
 def _register_handlers() -> None:
     dp.include_router(router)
-    logger.info("All Telegram bot handlers registered with Router")
+    logger.info("All Telegram bot handlers registered with Router (Rich Text UI)")
 
 
 _register_handlers()

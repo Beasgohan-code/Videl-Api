@@ -1,0 +1,21 @@
+[package]
+name = "videl_api_key_core"
+version = "3.2.0"
+edition = "2021"
+
+[lib]
+name = "videl_api_key_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.20", features = ["extension-module"] }
+sha2 = "0.10"
+rand = "0.8"
+hex = "0.4"
+
+[dependencies.pyo3-asyncio]
+version = "0.20"
+optional = true
+
+[features]
+async = ["pyo3-asyncio"]
